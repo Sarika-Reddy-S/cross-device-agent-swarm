@@ -1,0 +1,41 @@
+version: "3.9"
+
+services:
+  mqtt:
+    image: eclipse-mosquitto:2
+    ports:
+      - "1883:1883"
+    volumes:
+      - ./mqtt/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
+
+  backend:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      - MQTT_HOST=mqtt
+      - DATABASE_URL=sqlite:////app/data/agent_swarm.db
+      - OLLAMA_BASE_URL=http://host.docker.internal:11434
+    volumes:
+      - backend_data:/app/data
+      - ./demo:/app/../demo:ro
+    depends_on:
+      - mqtt
+    # Camera/ADB access requires host devices; run the backend on the host
+    # (not in Docker) if you need a real webcam or `adb` reaching a USB phone.
+    # devices:
+    #   - "/dev/video0:/dev/video0"
+
+  frontend:
+    build: ./frontend
+    ports:
+      - "4173:4173"
+    environment:
+      - VITE_API_URL=http://localhost:8000
+    depends_on:
+      - backend
+
+volumes:
+  backend_data:

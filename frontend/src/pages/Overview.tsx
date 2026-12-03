@@ -1,0 +1,137 @@
+import { api } from "../api/client";
+import { usePolling } from "../hooks/usePolling";
+import { Card } from "../components/Card";
+import { StatusBadge } from "../components/StatusBadge";
+import type { Agent, SystemStatus, HardwareStatus } from "../types";
+
+const MODE_ICON: Record<string, string> = {
+  real: "\ud83d\udfe2",
+  demo: "\ud83d\udfe1",
+  simulator: "\ud83d\udfe1",
+  connected: "\ud83d\udfe2",
+  disconnected: "\ud83d\udd34",
+};
+
+function HardwareCard({ title, hw }: { title: string; hw?: { mode: string; status: string; device?: string; browser?: string; connection?: string; device_info?: Record<string, any> } }) {
+  if (!hw) return null;
+  const icon = MODE_ICON[hw.mode] || "\u26aa";
+  return (
+    <Card>
+      <div className="mb-1 text-xs font-bold uppercase tracking-wide text-slate-500">{title}</div>
+      <div className="flex items-center gap-2">
+        <span className="text-lg">{icon}</span>
+        <span className="font-semibold uppercase">{hw.mode === "real" ? "REAL" : hw.mode === "simulator" ? "SIMULATOR" : hw.mode === "connected" ? "CONNECTED" : "DEMO"}</span>
+      </div>
+      <div className="mt-1 space-y-0.5 text-xs text-slate-400">
+        {hw.device && <div>Device: <span className="text-slate-200">{hw.device}</span></div>}
+        {hw.browser && <div>Browser: <span className="text-slate-200">{hw.browser}</span></div>}
+        {hw.connection && hw.connection !== "N/A" && <div>Connection: <span className="text-slate-200">{hw.connection}</span></div>}
+        <div>Status: <span className="text-slate-200">{hw.status}</span></div>
+        {hw.device_info && Object.keys(hw.device_info).length > 0 && (
+          <div className="mt-1">
+            {Object.entries(hw.device_info).map(([k, v]) => (
+              <div key={k}>{k}: <span className="text-slate-200">{String(v)}</span></div>
+            ))}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+export function Overview() {
+  const { data: status } = usePolling<SystemStatus>(() => api.systemStatus(), 4000);
+  const { data: agents } = usePolling<Agent[]>(() => api.agents(), 4000);
+  const { data: hardware } = usePolling<HardwareStatus>(() => api.hardwareStatus(), 5000);
+
+  return (
+    <div className="space-y-6">
+      {status?.demo_mode && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm font-semibold text-amber-300">
+          DEMO MODE \u2014 camera, vision, and mobile actions are simulated where real hardware/models are unavailable.
+        </div>
+      )}
+
+      {!status?.demo_mode && (
+        <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-sm font-semibold text-emerald-300">
+          REAL DEVICE MODE \u2014 hardware auto-detection is active. Real devices are used when available, demo fallback when not.
+        </div>
+      )}
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-5">
+        <HardwareCard title="CAMERA" hw={hardware?.camera} />
+        <HardwareCard title="DESKTOP" hw={hardware?.desktop} />
+        <HardwareCard title="MOBILE" hw={hardware?.mobile} />
+        <HardwareCard title="MQTT" hw={hardware?.mqtt} />
+        <HardwareCard title="MASTER" hw={hardware?.master} />
+      </div>
+
+      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+        <Card title="MQTT">
+          <div className="text-lg font-semibold">
+            {status?.mqtt.connected ? "Connected" : "Disconnected"}
+          </div>
+          <div className="text-xs text-slate-500">mode: {status?.mqtt.mode ?? "\u2014"}</div>
+        </Card>
+        <Card title="AI Provider">
+          <div className="text-lg font-semibold capitalize">{status?.ai_provider ?? "\u2014"}</div>
+          <div className="text-xs text-slate-500">
+            {status?.ai_provider === "mock" ? "Reason: local model unavailable" : "Status: Connected"}
+          </div>
+        </Card>
+        <Card title="Vision Provider">
+          <div className="text-lg font-semibold capitalize">{status?.vision_provider ?? "\u2014"}</div>
+        </Card>
+        <Card title="Database">
+          <div className="text-lg font-semibold capitalize">{status?.database ?? "\u2014"}</div>
+        </Card>
+      </div>
+
+      <Card title="Agents">
+        <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+          {(agents ?? []).map((a) => (
+            <div key={a.id} className="rounded-lg border border-white/10 px-3 py-2">
+              <div className="flex items-center justify-between">
+                <div>
+                  <div className="font-medium capitalize">{a.type} Agent</div>
+                  <div className="text-xs text-slate-500">{a.id}</div>
+                </div>
+                <StatusBadge status={a.status} />
+              </div>
+              {a.device_mode && (
+                <div className="mt-1 text-xs">
+                  <span className={a.device_mode === "real" ? "text-emerald-400" : "text-amber-400"}>
+                    {a.device_mode === "real" ? "\ud83d\udfe2 REAL" : "\ud83d\udfe1 " + (a.device_mode === "simulator" ? "SIMULATOR" : "DEMO")}
+                  </span>
+                  {a.device_info?.browser && <span className="ml-2 text-slate-400">({a.device_info.browser})</span>}
+                  {a.device_info?.device && <span className="ml-2 text-slate-400">({a.device_info.device})</span>}
+                </div>
+              )}
+            </div>
+          ))}
+          {(!agents || agents.length === 0) && (
+            <div className="text-sm text-slate-500">No agents reporting yet.</div>
+          )}
+        </div>
+      </Card>
+
+      <Card title="Performance">
+        <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+          <Metric label="Total Actions" value={status?.metrics.total_actions ?? 0} />
+          <Metric label="Success Rate" value={`${Math.round((status?.metrics.success_rate ?? 0) * 100)}%`} />
+          <Metric label="Avg Latency" value={`${status?.metrics.avg_latency_ms ?? 0} ms`} />
+          <Metric label="Failed" value={status?.metrics.failed ?? 0} />
+        </div>
+      </Card>
+    </div>
+  );
+}
+
+function Metric({ label, value }: { label: string; value: string | number }) {
+  return (
+    <div>
+      <div className="text-2xl font-bold">{value}</div>
+      <div className="text-xs text-slate-500">{label}</div>
+    </div>
+  );
+}

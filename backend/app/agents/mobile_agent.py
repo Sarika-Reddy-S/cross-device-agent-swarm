@@ -1,0 +1,63 @@
+"""Mobile Agent: ADB-based Android automation with an automatic Mobile
+Simulator fallback so the document->form workflow is always demonstrable."""
+from __future__ import annotations
+
+from .base_agent import BaseAgent
+from ..automation.android import AndroidAutomation
+
+
+class MobileAgent(BaseAgent):
+    agent_type = "mobile"
+    capabilities = ["launch_app", "tap", "type_text", "back", "home", "verify_screen", "screenshot"]
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.android = AndroidAutomation()
+
+    async def execute_action(self, action: str, payload: dict) -> dict:
+        if action == "open_student_form":
+            return await self.android.execute("launch_app", {"app_name": "StudentRegistration"})
+        if action == "fill_student_form":
+            if payload.get("extraction_failed"):
+                raise RuntimeError(payload.get("error") or "extraction failed; refusing to fill form")
+            fields = payload.get("fields")
+            if not fields:
+                fields = {
+                    "name": payload.get("name", ""),
+                    "roll_number": payload.get("roll_number", ""),
+                    "college": payload.get("college", ""),
+                    "branch": payload.get("branch", ""),
+                }
+            required = ("name", "roll_number", "college", "branch")
+            missing = [k for k in required if not (fields.get(k) or "").strip()]
+            if missing:
+                raise RuntimeError(
+                    f"Cannot fill student form: missing extracted fields {missing}. "
+                    "Not substituting hardcoded student data."
+                )
+            last = {}
+            entered: dict[str, str] = {}
+            for field, value in fields.items():
+                if value:
+                    last = await self.android.execute("type_text", {"field": field, "text": value})
+                    entered[field] = value
+            submit = await self.android.execute("tap", {"target": "submit"})
+            form_fields = last.get("form_fields") if isinstance(last, dict) else None
+            if self.android.real_device:
+                form_fields = dict(self.android._real_fields)
+            elif not form_fields:
+                form_fields = dict(self.android.simulator.form_fields)
+            return {
+                "typed": last,
+                "submit": submit,
+                "fields_entered": entered,
+                "form_fields": form_fields,
+                "mode": "real" if self.android.real_device else "simulated",
+                "payload_fields": dict(fields),
+            }
+        if action == "verify_submission":
+            result = await self.android.execute("verify_screen", {})
+            if self.android.real_device and "form_fields" not in result:
+                result["form_fields"] = dict(self.android._real_fields)
+            return result
+        return await self.android.execute(action, payload)
