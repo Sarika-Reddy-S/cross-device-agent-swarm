@@ -48,20 +48,40 @@ def _has_any(text: str, keywords: tuple[str, ...]) -> bool:
 def _extract_file_query(user_request: str) -> str:
     m_ext = _FILE_EXT_RE.search(user_request)
     if m_ext:
-        return m_ext.group(0)
+        return m_ext.group(0).strip(".,!?;:")
     quoted = re.findall(r"['\"]([^'\"]+)['\"]", user_request)
     if quoted:
         return quoted[0].strip()
-    tokens = [
-        tok for tok in re.findall(r"[a-zA-Z0-9._-]+", user_request.lower())
-        if tok not in _DESKTOP_NOISE
-    ]
+    tokens = []
+    for raw_tok in re.findall(r"[a-zA-Z0-9._-]+", user_request.lower()):
+        tok = raw_tok.strip(".,!?;:")
+        if tok and tok not in _DESKTOP_NOISE:
+            tokens.append(tok)
     return " ".join(tokens).strip() or user_request.strip()
 
 
+_INLINE_STOP = r"(?=,|;|\n|\b(?:Student\s*Name|Name|Roll\s*Number|College|Branch|Year)\s*[:\-]|\b(?:into|onto|in)\s+(?:my|the|an?)\s+(?:connected\s+)?(?:android|mobile|student|registration)\b|$)"
+_INLINE_PATTERNS = {
+    "name": rf"(?:Student\s*Name|Name)\s*[:\-]\s*(.+?){_INLINE_STOP}",
+    "roll_number": rf"Roll\s*Number\s*[:\-]\s*(.+?){_INLINE_STOP}",
+    "college": rf"College\s*[:\-]\s*(.+?){_INLINE_STOP}",
+    "branch": rf"Branch\s*[:\-]\s*(.+?){_INLINE_STOP}",
+    "year": rf"Year\s*[:\-]\s*(.+?){_INLINE_STOP}",
+}
+
+
 def _extract_inline_student_fields(user_request: str) -> dict[str, str]:
-    fields = parse_document(user_request, 1.0).get("fields") or {}
-    return {k: v.strip() for k, v in fields.items() if isinstance(v, str) and v.strip()}
+    fields: dict[str, str] = {}
+    for key, pattern in _INLINE_PATTERNS.items():
+        m = re.search(pattern, user_request, re.IGNORECASE)
+        if m:
+            val = m.group(1).strip(" ,.;:\t\r\n")
+            if val:
+                fields[key] = val
+    if not fields:
+        fallback = parse_document(user_request, 1.0).get("fields") or {}
+        fields = {k: v.strip() for k, v in fallback.items() if isinstance(v, str) and v.strip()}
+    return fields
 
 
 def decompose(user_request: str) -> dict[str, Any]:

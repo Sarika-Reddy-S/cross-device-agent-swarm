@@ -78,7 +78,11 @@ def _resolve_search_dirs(scope: str | None = None, directory: str | None = None)
 
 
 def _extract_query_tokens(query: str) -> list[str]:
-    raw_tokens = re.findall(r"[a-z0-9._-]+", (query or "").lower())
+    raw_tokens = [
+        t.strip(".,!?;:")
+        for t in re.findall(r"[a-z0-9._-]+", (query or "").lower())
+    ]
+    raw_tokens = [t for t in raw_tokens if t]
     filtered = [t for t in raw_tokens if t not in _NOISE_TOKENS]
     return filtered or raw_tokens
 
