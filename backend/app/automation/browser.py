@@ -277,7 +277,15 @@ class BrowserAutomation:
         if url is not None and not _is_allowed(url):
             return {"status": "blocked", "reason": f"URL not in allowlist: {url}", "url": url}
 
+        require_real = bool(payload.get("require_real")) or (not settings.demo_mode)
+
         if not self._playwright_ready:
+            if require_real:
+                return {
+                    "status": "failed",
+                    "error": "Playwright browser binaries not installed; refusing simulated fallback",
+                    "action": action,
+                }
             return {
                 "status": "simulated",
                 "reason": "Playwright browser binaries not installed in this environment",
@@ -292,6 +300,12 @@ class BrowserAutomation:
         except Exception as exc:  # noqa: BLE001
             msg = str(exc)
             if "Executable doesn't exist" in msg or "playwright install" in msg:
+                if require_real:
+                    return {
+                        "status": "failed",
+                        "error": "Chromium browser binary unavailable; refusing simulated fallback",
+                        "action": action,
+                    }
                 return {
                     "status": "simulated",
                     "reason": "Chromium browser binary unavailable in this environment; "

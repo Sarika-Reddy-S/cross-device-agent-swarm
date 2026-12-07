@@ -323,9 +323,18 @@ class AndroidAutomation:
         return path
 
     async def execute(self, action: str, payload: dict) -> dict[str, Any]:
+        from ..config import settings
+
         self.refresh_devices()
         if self.real_device:
             return await self._execute_real(action, payload)
+        require_real = bool(payload.get("require_real")) or (not settings.demo_mode)
+        if require_real:
+            return {
+                "status": "failed",
+                "mode": "unavailable",
+                "error": "No connected Android device detected via ADB; refusing simulator fallback",
+            }
         return self._execute_simulated(action, payload)
 
     async def _execute_real(self, action: str, payload: dict) -> dict[str, Any]:

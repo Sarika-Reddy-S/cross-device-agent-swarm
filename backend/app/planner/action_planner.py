@@ -11,6 +11,7 @@ ALLOWED_ACTIONS = {
     "laptop": {
         "open_url", "search_web", "take_screenshot", "screenshot", "read_page",
         "click", "type", "select", "navigate", "go_back", "extract_text",
+        "find_file", "read_file",
         "desktop_screenshot", "desktop_click", "desktop_type",
     },
     "mobile": {

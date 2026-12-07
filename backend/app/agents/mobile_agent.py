@@ -15,6 +15,9 @@ class MobileAgent(BaseAgent):
         self.android = AndroidAutomation()
 
     async def execute_action(self, action: str, payload: dict) -> dict:
+        require_real = bool(payload.get("require_real"))
+        real_flag = {"require_real": True} if require_real else {}
+
         if action == "open_student_form":
             res = await self.android.execute("launch_app", payload)
             if res.get("status") == "failed":
@@ -42,11 +45,11 @@ class MobileAgent(BaseAgent):
             entered: dict[str, str] = {}
             for field, value in fields.items():
                 if value:
-                    last = await self.android.execute("type_text", {"field": field, "text": value})
+                    last = await self.android.execute("type_text", {"field": field, "text": value, **real_flag})
                     if isinstance(last, dict) and last.get("status") == "failed":
                         raise RuntimeError(last.get("error") or f"failed to enter field '{field}'")
                     entered[field] = value
-            submit = await self.android.execute("tap", {"target": "submit"})
+            submit = await self.android.execute("tap", {"target": "submit", **real_flag})
             if isinstance(submit, dict) and submit.get("status") == "failed":
                 raise RuntimeError(submit.get("error") or "failed to tap submit")
             form_fields = last.get("form_fields") if isinstance(last, dict) else None
@@ -55,6 +58,7 @@ class MobileAgent(BaseAgent):
             elif not form_fields:
                 form_fields = dict(self.android.simulator.form_fields)
             return {
+                "status": "completed",
                 "typed": last,
                 "submit": submit,
                 "fields_entered": entered,
@@ -63,7 +67,7 @@ class MobileAgent(BaseAgent):
                 "payload_fields": dict(fields),
             }
         if action == "verify_submission":
-            result = await self.android.execute("verify_screen", {})
+            result = await self.android.execute("verify_screen", dict(real_flag))
             if self.android.real_device and "form_fields" not in result:
                 result["form_fields"] = dict(self.android._real_fields)
             return result

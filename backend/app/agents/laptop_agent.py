@@ -20,6 +20,8 @@ class LaptopAgent(BaseAgent):
         "type",
         "select",
         "go_back",
+        "find_file",
+        "read_file",
         "desktop_screenshot",
         "desktop_click",
         "desktop_type",
@@ -35,7 +37,7 @@ class LaptopAgent(BaseAgent):
         await super().stop()
 
     async def execute_action(self, action: str, payload: dict) -> dict:
-        if action.startswith("desktop_"):
+        if action.startswith("desktop_") or action in ("find_file", "read_file"):
             return await self.desktop.execute(action, payload)
         if action == "search_web":
             payload = {**payload, "url": payload.get("url", "https://en.wikipedia.org/wiki/Special:Search")}

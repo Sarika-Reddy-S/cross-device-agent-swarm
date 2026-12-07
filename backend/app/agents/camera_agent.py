@@ -69,6 +69,9 @@ class CameraAgent(BaseAgent):
     capabilities = ["capture", "ocr", "vision"]
 
     async def execute_action(self, action: str, payload: dict) -> dict:
+        require_real = bool(payload.get("require_real")) or (not settings.demo_mode)
+        require_student_fields = bool(payload.get("require_student_fields", True))
+
         image_bytes = None
         source = "sample"
         camera_index = None
@@ -88,15 +91,24 @@ class CameraAgent(BaseAgent):
                     camera_index = resolved_index
                     source = "webcam"
                 except Exception as exc:  # noqa: BLE001
+                    camera_error = str(exc)
+                    if require_real:
+                        raise RuntimeError(
+                            f"No connected webcam available ({camera_error}); refusing demo sample fallback"
+                        ) from exc
                     image_bytes = _load_sample_image()
                     source = "sample"
-                    camera_error = str(exc)
             else:
+                if require_real:
+                    raise RuntimeError(
+                        "No connected webcam detected; refusing demo sample fallback"
+                    )
                 image_bytes = _load_sample_image()
                 source = "sample"
 
         processed = preprocess(image_bytes)
-        ocr_result = run_ocr(processed)
+        allow_demo_ocr = (source == "sample") and bool(settings.demo_mode) and not bool(payload.get("require_real_ocr"))
+        ocr_result = run_ocr(processed, allow_demo=allow_demo_ocr)
         structured = parse_document(ocr_result["text"], ocr_result["confidence"])
         ocr_mode = ocr_result.get("ocr_mode") or (
             "REAL" if ocr_result.get("engine") == "tesseract" else
@@ -111,10 +123,11 @@ class CameraAgent(BaseAgent):
         missing = [k for k in REQUIRED_FIELDS if not fields.get(k)]
         result = {
             "source": source,
-            "mode": "real" if source == "webcam" else "demo",
+            "mode": "real" if source in ("webcam", "uploaded") else "demo",
             "ocr_engine": ocr_result["engine"],
             "ocr_mode": ocr_mode,
             "vision_provider": vision_result["provider"],
+            "text": ocr_result.get("text", ""),
             **structured,
         }
         if camera_index is not None:
@@ -125,10 +138,18 @@ class CameraAgent(BaseAgent):
         if camera_error:
             result["camera_error"] = camera_error
 
-        if ocr_mode == "ERROR" or missing:
+        if ocr_mode == "ERROR":
+            raise RuntimeError(
+                f"OCR extraction failed (ocr_mode={ocr_mode}, engine={ocr_result.get('engine')}): "
+                f"{ocr_result.get('error') or 'no text extracted'}. "
+                "Not substituting hardcoded student data."
+            )
+        if require_student_fields and missing:
             raise RuntimeError(
                 f"OCR extraction failed (ocr_mode={ocr_mode}, engine={ocr_result.get('engine')}): "
                 f"missing fields {missing or 'all'}. "
                 "Not substituting hardcoded student data."
             )
+        if not require_student_fields and not (ocr_result.get("text") or "").strip():
+            raise RuntimeError("OCR extraction returned empty document text.")
         return result

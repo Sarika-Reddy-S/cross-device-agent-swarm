@@ -17,11 +17,15 @@ def plan_task(user_request: str) -> dict:
     return validate_plan(plan)
 
 
-async def plan_task_async(user_request: str, llm: LLMProvider | None = None) -> dict:
+async def plan_task_async(
+    user_request: str,
+    llm: LLMProvider | None = None,
+    agent_statuses: dict[str, str] | None = None,
+) -> dict:
     provider = llm or await get_llm_provider()
     if provider.name != "mock" and await provider.is_available():
         try:
-            plan = await decompose_with_llm(user_request, provider)
+            plan = await decompose_with_llm(user_request, provider, agent_statuses=agent_statuses)
             logger.info("Planned task via LLM provider '%s' (%d subtasks)", provider.name, len(plan["tasks"]))
             return plan
         except Exception as exc:  # noqa: BLE001

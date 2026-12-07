@@ -44,6 +44,7 @@ class MasterAgent:
         self._bg_tasks: set[asyncio.Task] = set()
         self._task_runners: dict[str, asyncio.Task] = {}
         self._cancelled_tasks: set[str] = set()
+        self._agent_statuses: dict[str, dict[str, str]] = {}
         self._running = False
 
     def _idle_status(self) -> str:
@@ -117,7 +118,58 @@ class MasterAgent:
         return task
 
     async def _on_status(self, _topic: str, payload: dict):
+        agent_type = payload.get("agent_type")
+        agent_id = payload.get("agent_id")
+        status = payload.get("status")
+        if agent_type and agent_id and status:
+            self._agent_statuses.setdefault(agent_type, {})[agent_id] = status
         agent_service.upsert_status(payload)
+
+    def _current_agent_statuses(self) -> dict[str, str]:
+        """Summarize live status per agent_type (separate from intent selection)."""
+        summary: dict[str, str] = {}
+        healthy = {"READY", "BUSY", "online", "CONNECTING"}
+        for agent_type, instances in self._agent_statuses.items():
+            vals = list(instances.values())
+            if any(v in healthy for v in vals):
+                summary[agent_type] = next(v for v in vals if v in healthy)
+            elif vals:
+                summary[agent_type] = vals[0]
+        return summary
+
+    def _unavailable_required_agents(self, plan: dict) -> list[tuple[str, str]]:
+        """Check availability of agents strictly required by the plan.
+
+        Runs only when MasterAgent is actively running on the bus so isolated
+        unit tests calling run_task() without start() still behave as expected.
+        """
+        if not self._running:
+            return []
+
+        healthy = {"READY", "BUSY", "online"}
+        required_types = sorted({t["agent"] for t in plan["tasks"]})
+        unavailable: list[tuple[str, str]] = []
+
+        if self._agent_statuses:
+            for agent_type in required_types:
+                instances = self._agent_statuses.get(agent_type, {})
+                if any(st in healthy for st in instances.values()):
+                    continue
+                if instances:
+                    state = next(iter(instances.values()))
+                else:
+                    state = "OFFLINE"
+                unavailable.append((agent_type, state))
+            return unavailable
+
+        # Fallback when Master hasn't received any status heartbeat yet
+        db_agents = agent_service.list_agents()
+        if db_agents:
+            for agent_type in required_types:
+                matching = [a for a in db_agents if a["type"] == agent_type]
+                if matching and not any(a["status"] in healthy for a in matching):
+                    unavailable.append((agent_type, matching[0]["status"]))
+        return unavailable
 
     async def _on_result(self, _topic: str, payload: dict):
         subtask_id = payload.get("subtask_id")
@@ -202,10 +254,22 @@ class MasterAgent:
         await event_bus.emit(task_id, "master", "task_created", "task created")
 
         try:
-            plan = await plan_task_async(user_request)
+            plan = await plan_task_async(
+                user_request,
+                agent_statuses=self._current_agent_statuses() or None,
+            )
         except PlanValidationError as exc:
             task_service.update_task_status(task_id, "FAILED", error=str(exc))
             await event_bus.emit(task_id, "master", "planning_failed", str(exc), level="ERROR")
+            self.status = self._idle_status()
+            return task_service.get_task(task_id)
+
+        unavailable = self._unavailable_required_agents(plan)
+        if unavailable:
+            detail = ", ".join(f"{agent} ({state})" for agent, state in unavailable)
+            err = f"Required agent(s) unavailable: {detail}"
+            task_service.update_task_status(task_id, "FAILED", error=err)
+            await event_bus.emit(task_id, "master", "agent_unavailable", err, level="ERROR")
             self.status = self._idle_status()
             return task_service.get_task(task_id)
 
@@ -343,7 +407,10 @@ class MasterAgent:
 
                 if status == "completed":
                     execution_service.finish_execution(exec_id, "completed")
-                    verified, reason = verify_result(agent, action, result_msg.get("result", {}))
+                    require_real = bool(payload.get("require_real")) or (not settings.demo_mode)
+                    verified, reason = verify_result(
+                        agent, action, result_msg.get("result", {}), require_real=require_real
+                    )
                     if verified:
                         task_service.update_subtask(subtask_id, status="COMPLETED", output=result_msg.get("result"))
                         await event_bus.emit(task_id, agent, "subtask_completed",
@@ -355,7 +422,18 @@ class MasterAgent:
 
                 execution_service.finish_execution(exec_id, "failed")
                 error = result_msg.get("error") or (result_msg.get("result") or {}).get("error") or "unknown error"
-                if attempt < settings.max_task_retries and not self._is_cancelled(task_id):
+                non_retryable = any(
+                    marker in error.lower()
+                    for marker in (
+                        "refusing demo",
+                        "refusing simulator",
+                        "no connected webcam",
+                        "no connected android",
+                        "no file matching",
+                        "file not found",
+                    )
+                )
+                if not non_retryable and attempt < settings.max_task_retries and not self._is_cancelled(task_id):
                     task_service.update_subtask(subtask_id, status="RETRYING", retry_count=str(attempt + 1),
                                                  error=error)
                     await event_bus.emit(task_id, agent, "subtask_retry",
@@ -378,11 +456,11 @@ class MasterAgent:
         return False
 
     def _build_payload(self, subtask: dict, task_id: str) -> dict:
-        """Wires planner parameters and camera OCR output into downstream payloads.
+        """Wires planner parameters and upstream OCR/file outputs into downstream payloads.
 
-        For fill_student_form: the exact extracted fields must flow through
-        Master -> MQTT -> Mobile; missing extraction is reported as failure.
-        For laptop actions (e.g. search_web): passes extracted fields/query context.
+        For fill_student_form: accepts fields from inline planner payload,
+        camera OCR output, or laptop read_file output; missing fields report failure.
+        For laptop actions (read_file, search_web): passes upstream file_path or fields.
         """
         action = subtask["action"]
         agent = subtask["agent"]
@@ -390,12 +468,21 @@ class MasterAgent:
 
         task = task_service.get_task(task_id)
         camera_output = None
+        laptop_file_path = None
+        laptop_fields: dict = {}
         if task:
             for s in task["subtasks"]:
-                if s["agent"] == "camera" and s["output"]:
-                    camera_output = s["output"]
-                    break
-        fields = (camera_output or {}).get("fields") or {}
+                out = s.get("output") or {}
+                if s["agent"] == "camera" and out and camera_output is None:
+                    camera_output = out
+                if s["agent"] == "laptop" and out:
+                    if s["action"] == "find_file" and out.get("file_path"):
+                        laptop_file_path = out["file_path"]
+                    if isinstance(out.get("fields"), dict) and out["fields"]:
+                        laptop_fields = out["fields"]
+
+        inline_fields = base_payload.get("fields") if isinstance(base_payload.get("fields"), dict) else {}
+        fields = (camera_output or {}).get("fields") or laptop_fields or inline_fields or {}
 
         if action == "fill_student_form":
             missing = [k for k in REQUIRED_STUDENT_FIELDS if not fields.get(k)]
@@ -404,7 +491,7 @@ class MasterAgent:
                     "fields": {},
                     "extraction_failed": True,
                     "error": (
-                        f"No extracted student fields from camera OCR (missing {missing}). "
+                        f"No extracted student fields from camera OCR, file, or prompt (missing {missing}). "
                         "Refusing to substitute hardcoded student data."
                     ),
                     "ocr_mode": (camera_output or {}).get("ocr_mode"),
@@ -412,15 +499,20 @@ class MasterAgent:
             traced = {k: fields[k] for k in REQUIRED_STUDENT_FIELDS}
             extra = {k: v for k, v in fields.items() if k not in traced}
             traced.update(extra)
-            return {
+            out_payload = {
                 **base_payload,
                 "fields": traced,
                 "source_task_id": task_id,
-                "ocr_mode": (camera_output or {}).get("ocr_mode"),
-                "ocr_engine": (camera_output or {}).get("ocr_engine"),
             }
+            if camera_output:
+                out_payload["ocr_mode"] = camera_output.get("ocr_mode")
+                out_payload["ocr_engine"] = camera_output.get("ocr_engine")
+            return out_payload
 
         if agent == "laptop":
+            if action == "read_file" and not (base_payload.get("file_path") or base_payload.get("path")):
+                if laptop_file_path:
+                    base_payload["file_path"] = laptop_file_path
             if fields:
                 base_payload.setdefault("extracted_fields", dict(fields))
             if action == "search_web" and not base_payload.get("query"):
@@ -438,13 +530,26 @@ class MasterAgent:
     def _combine_results(self, task_id: str, subtasks: dict) -> dict:
         task = task_service.get_task(task_id)
         summary = {s["agent"] + ":" + s["action"]: s["output"] for s in task["subtasks"]}
+        agents_executed: list[str] = []
         extracted = {}
+        file_path = None
         for s in task["subtasks"]:
-            if s["agent"] == "camera" and s.get("output"):
-                extracted = (s["output"] or {}).get("fields") or {}
-                break
-        return {
+            if s["agent"] not in agents_executed:
+                agents_executed.append(s["agent"])
+            out = s.get("output") or {}
+            if s["agent"] == "camera" and out and not extracted:
+                extracted = out.get("fields") or {}
+            if s["agent"] == "laptop" and out:
+                if out.get("file_path") and file_path is None:
+                    file_path = out["file_path"]
+                if not extracted and isinstance(out.get("fields"), dict):
+                    extracted = out["fields"]
+        combined = {
             "summary": summary,
+            "agents_executed": agents_executed,
             "subtask_count": len(subtasks),
             "extracted_fields": extracted,
         }
+        if file_path:
+            combined["file_path"] = file_path
+        return combined

@@ -116,7 +116,9 @@ export function TaskDetail({
 
   const subtasks = task?.subtasks ?? [];
   const camera = subtasks.find((s) => s.agent === "camera");
+  const laptop = subtasks.find((s) => s.agent === "laptop");
   const fill = subtasks.find((s) => s.action === "fill_student_form");
+  const mobile = subtasks.find((s) => s.agent === "mobile");
   const verify = subtasks.find((s) => s.action === "verify_submission");
   const extracted: Record<string, string> =
     task?.extracted_fields && Object.keys(task.extracted_fields).length > 0
@@ -200,9 +202,18 @@ export function TaskDetail({
         {actionError && <div className="mt-2 text-xs text-red-400">{actionError}</div>}
         {task.error && <div className="mt-2 text-sm text-red-400">{task.error}</div>}
         <div className="mt-3 flex flex-wrap gap-2 text-xs">
-          <span className="rounded border border-white/10 px-2 py-1">Camera: {modeLabel(modes.camera ?? camera?.output?.mode)}</span>
-          <span className="rounded border border-white/10 px-2 py-1">OCR: {modeLabel(modes.ocr ?? camera?.output?.ocr_mode)}</span>
-          <span className="rounded border border-white/10 px-2 py-1">Mobile: {modeLabel(modes.mobile ?? fill?.output?.mode)}</span>
+          {camera && (
+            <>
+              <span className="rounded border border-white/10 px-2 py-1">Camera: {modeLabel(modes.camera ?? camera?.output?.mode)}</span>
+              <span className="rounded border border-white/10 px-2 py-1">OCR: {modeLabel(modes.ocr ?? camera?.output?.ocr_mode)}</span>
+            </>
+          )}
+          {laptop && (
+            <span className="rounded border border-white/10 px-2 py-1">Laptop: {modeLabel(laptop?.output?.status)}</span>
+          )}
+          {mobile && (
+            <span className="rounded border border-white/10 px-2 py-1">Mobile: {modeLabel(modes.mobile ?? fill?.output?.mode ?? mobile?.output?.mode)}</span>
+          )}
         </div>
       </Card>
 

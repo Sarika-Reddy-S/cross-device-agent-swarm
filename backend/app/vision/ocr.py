@@ -33,7 +33,7 @@ def tesseract_available() -> bool:
     return bool(shutil.which("tesseract"))
 
 
-def run_ocr(image_bytes: bytes) -> dict[str, Any]:
+def run_ocr(image_bytes: bytes, *, allow_demo: bool = True) -> dict[str, Any]:
     if _TESSERACT_AVAILABLE or tesseract_available():
         try:
             import pytesseract as _tess
@@ -61,6 +61,14 @@ def run_ocr(image_bytes: bytes) -> dict[str, Any]:
                 "confidence": 0.0,
                 "error": str(exc),
             }
+    if not allow_demo:
+        return {
+            "engine": "tesseract-missing",
+            "ocr_mode": "ERROR",
+            "text": "",
+            "confidence": 0.0,
+            "error": "Tesseract OCR is not installed; refusing demo text fallback",
+        }
     return {
         "engine": "mock",
         "ocr_mode": "DEMO",
