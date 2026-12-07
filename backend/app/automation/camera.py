@@ -14,8 +14,10 @@ from pathlib import Path
 logger = logging.getLogger("agent_swarm.camera")
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
+_APP_ROOT = Path(__file__).resolve().parents[2]
 _SAMPLE_CANDIDATES = [
     _REPO_ROOT / "demo" / "sample_documents" / "student_document.png",
+    _APP_ROOT / "demo" / "sample_documents" / "student_document.png",
     _REPO_ROOT / "demo" / "sample_images" / "sample_student_document.png",
 ]
 

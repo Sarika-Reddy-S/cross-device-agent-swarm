@@ -5,22 +5,26 @@ import { StatusBadge } from "../components/StatusBadge";
 import type { Agent, SystemStatus, HardwareStatus } from "../types";
 
 const MODE_ICON: Record<string, string> = {
-  real: "\ud83d\udfe2",
-  demo: "\ud83d\udfe1",
-  simulator: "\ud83d\udfe1",
-  connected: "\ud83d\udfe2",
-  disconnected: "\ud83d\udd34",
+  real: "🟢",
+  demo: "🟡",
+  simulator: "🟡",
+  connected: "🟢",
+  mosquitto: "🟢",
+  "fallback-inprocess": "🟡",
+  disconnected: "🔴",
 };
 
-function HardwareCard({ title, hw }: { title: string; hw?: { mode: string; status: string; device?: string; browser?: string; connection?: string; device_info?: Record<string, any> } }) {
+function HardwareCard({ title, hw }: { title: string; hw?: { mode: string; status: string; device?: string; browser?: string; connection?: string; device_info?: Record<string, any> | null } }) {
   if (!hw) return null;
-  const icon = MODE_ICON[hw.mode] || "\u26aa";
+  const icon = MODE_ICON[hw.mode] || "⚪";
   return (
     <Card>
       <div className="mb-1 text-xs font-bold uppercase tracking-wide text-slate-500">{title}</div>
       <div className="flex items-center gap-2">
         <span className="text-lg">{icon}</span>
-        <span className="font-semibold uppercase">{hw.mode === "real" ? "REAL" : hw.mode === "simulator" ? "SIMULATOR" : hw.mode === "connected" ? "CONNECTED" : "DEMO"}</span>
+        <span className="font-semibold uppercase">
+          {hw.mode === "real" ? "REAL" : hw.mode === "simulator" ? "SIMULATOR" : hw.mode === "connected" || hw.mode === "mosquitto" ? "CONNECTED" : hw.mode === "fallback-inprocess" ? "IN-PROCESS" : "DEMO"}
+        </span>
       </div>
       <div className="mt-1 space-y-0.5 text-xs text-slate-400">
         {hw.device && <div>Device: <span className="text-slate-200">{hw.device}</span></div>}
@@ -40,21 +44,35 @@ function HardwareCard({ title, hw }: { title: string; hw?: { mode: string; statu
 }
 
 export function Overview() {
-  const { data: status } = usePolling<SystemStatus>(() => api.systemStatus(), 4000);
-  const { data: agents } = usePolling<Agent[]>(() => api.agents(), 4000);
-  const { data: hardware } = usePolling<HardwareStatus>(() => api.hardwareStatus(), 5000);
+  const { data: status, error: statusError } = usePolling<SystemStatus>(() => api.systemStatus(), 4000);
+  const { data: agents, error: agentsError } = usePolling<Agent[]>(() => api.agents(), 4000);
+  const { data: hardware, error: hardwareError } = usePolling<HardwareStatus>(() => api.hardwareStatus(), 5000);
+
+  const pollError = statusError || agentsError || hardwareError;
 
   return (
     <div className="space-y-6">
-      {status?.demo_mode && (
-        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm font-semibold text-amber-300">
-          DEMO MODE \u2014 camera, vision, and mobile actions are simulated where real hardware/models are unavailable.
+      {pollError && (
+        <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-4 py-2 text-sm text-red-300">
+          Backend unreachable or returning errors: {pollError}
         </div>
       )}
 
-      {!status?.demo_mode && (
+      {!status && !statusError && (
+        <div className="rounded-lg border border-white/10 bg-white/[0.02] px-4 py-2 text-sm text-slate-400">
+          Loading system status…
+        </div>
+      )}
+
+      {status?.demo_mode && (
+        <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-4 py-2 text-sm font-semibold text-amber-300">
+          DEMO MODE — camera, vision, and mobile actions are simulated where real hardware/models are unavailable.
+        </div>
+      )}
+
+      {status && !status.demo_mode && (
         <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-2 text-sm font-semibold text-emerald-300">
-          REAL DEVICE MODE \u2014 hardware auto-detection is active. Real devices are used when available, demo fallback when not.
+          REAL DEVICE MODE — hardware auto-detection is active. Real devices are used when available, demo fallback when not.
         </div>
       )}
 
@@ -69,21 +87,25 @@ export function Overview() {
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
         <Card title="MQTT">
           <div className="text-lg font-semibold">
-            {status?.mqtt.connected ? "Connected" : "Disconnected"}
+            {status ? (status.mqtt.connected ? "Connected" : "Disconnected") : "—"}
           </div>
-          <div className="text-xs text-slate-500">mode: {status?.mqtt.mode ?? "\u2014"}</div>
+          <div className="text-xs text-slate-500">mode: {status?.mqtt.mode ?? "—"}</div>
         </Card>
         <Card title="AI Provider">
-          <div className="text-lg font-semibold capitalize">{status?.ai_provider ?? "\u2014"}</div>
+          <div className="text-lg font-semibold capitalize">{status?.ai_provider ?? "—"}</div>
           <div className="text-xs text-slate-500">
-            {status?.ai_provider === "mock" ? "Reason: local model unavailable" : "Status: Connected"}
+            {status?.ai_provider === "mock"
+              ? "Reason: local model unavailable"
+              : status?.ai_provider
+              ? "Status: Connected"
+              : "Loading…"}
           </div>
         </Card>
         <Card title="Vision Provider">
-          <div className="text-lg font-semibold capitalize">{status?.vision_provider ?? "\u2014"}</div>
+          <div className="text-lg font-semibold capitalize">{status?.vision_provider ?? "—"}</div>
         </Card>
         <Card title="Database">
-          <div className="text-lg font-semibold capitalize">{status?.database ?? "\u2014"}</div>
+          <div className="text-lg font-semibold capitalize">{status?.database ?? "—"}</div>
         </Card>
       </div>
 
@@ -101,7 +123,7 @@ export function Overview() {
               {a.device_mode && (
                 <div className="mt-1 text-xs">
                   <span className={a.device_mode === "real" ? "text-emerald-400" : "text-amber-400"}>
-                    {a.device_mode === "real" ? "\ud83d\udfe2 REAL" : "\ud83d\udfe1 " + (a.device_mode === "simulator" ? "SIMULATOR" : "DEMO")}
+                    {a.device_mode === "real" ? "🟢 REAL" : `🟡 ${a.device_mode === "simulator" ? "SIMULATOR" : "DEMO"}`}
                   </span>
                   {a.device_info?.browser && <span className="ml-2 text-slate-400">({a.device_info.browser})</span>}
                   {a.device_info?.device && <span className="ml-2 text-slate-400">({a.device_info.device})</span>}
@@ -109,7 +131,10 @@ export function Overview() {
               )}
             </div>
           ))}
-          {(!agents || agents.length === 0) && (
+          {agentsError && (
+            <div className="text-sm text-red-400">Failed to load agents: {agentsError}</div>
+          )}
+          {!agentsError && (!agents || agents.length === 0) && (
             <div className="text-sm text-slate-500">No agents reporting yet.</div>
           )}
         </div>

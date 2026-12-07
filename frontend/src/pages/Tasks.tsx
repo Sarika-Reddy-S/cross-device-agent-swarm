@@ -15,20 +15,31 @@ const EXAMPLES = [
 export function TasksPage() {
   const [request, setRequest] = useState("");
   const [running, setRunning] = useState(false);
+  const [submitError, setSubmitError] = useState<string | null>(null);
   const [selected, setSelected] = useState<Task | null>(null);
   const { data: tasks, error } = usePolling<TaskSummary[]>(() => api.tasks(), 3000);
 
   async function execute() {
     if (!request.trim()) return;
     setRunning(true);
+    setSubmitError(null);
     try {
       const result = await api.createTask(request.trim());
-      setSelected(result as Task);
+      setSelected(result);
       setRequest("");
-    } catch (e) {
-      console.error(e);
+    } catch (e: any) {
+      setSubmitError(e?.message || "Failed to submit task");
     } finally {
       setRunning(false);
+    }
+  }
+
+  async function selectTask(id: string) {
+    setSubmitError(null);
+    try {
+      setSelected(await api.task(id));
+    } catch (e: any) {
+      setSubmitError(e?.message || "Failed to load task details");
     }
   }
 
@@ -54,12 +65,13 @@ export function TasksPage() {
               </button>
             ))}
           </div>
+          {submitError && <div className="mt-2 text-xs text-red-400">{submitError}</div>}
           <button
             onClick={execute}
             disabled={running || !request.trim()}
             className="mt-3 w-full rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-500 disabled:opacity-50"
           >
-            {running ? "Executing…" : "Execute Task"}
+            {running ? "Submitting…" : "Execute Task"}
           </button>
         </Card>
 
@@ -68,7 +80,7 @@ export function TasksPage() {
             {(tasks ?? []).map((t) => (
               <button
                 key={t.id}
-                onClick={async () => setSelected(await api.task(t.id))}
+                onClick={() => selectTask(t.id)}
                 className="flex w-full items-center justify-between rounded-lg border border-white/10 px-3 py-2 text-left hover:border-indigo-500/50"
               >
                 <div className="truncate pr-2 text-sm">{t.user_request}</div>
@@ -76,7 +88,10 @@ export function TasksPage() {
               </button>
             ))}
             {error && <div className="text-sm text-red-400">Failed to load tasks: {error}</div>}
-            {(!tasks || tasks.length === 0) && !error && (
+            {!tasks && !error && (
+              <div className="text-sm text-slate-500">Loading tasks…</div>
+            )}
+            {tasks && tasks.length === 0 && !error && (
               <div className="text-sm text-slate-500">No tasks yet — run one above.</div>
             )}
           </div>
@@ -85,7 +100,7 @@ export function TasksPage() {
 
       <div>
         {selected ? (
-          <TaskDetail taskId={selected.id} initial={selected} />
+          <TaskDetail key={selected.id} taskId={selected.id} initial={selected} onSelectTask={(t) => setSelected(t)} />
         ) : (
           <Card title="Live Execution">
             <div className="text-sm text-slate-500">Run or select a task to see its live execution monitor.</div>

@@ -34,29 +34,33 @@ async def test_camera_unavailable_uses_sample_fallback():
     await bus.connect()
     agent = CameraAgent(bus, agent_id="camera-fail")
     await agent.start()
+    try:
+        result_holder = {}
+        done = asyncio.Event()
 
-    result_holder = {}
-    done = asyncio.Event()
+        async def on_result(_t, msg):
+            result_holder.update(msg)
+            done.set()
 
-    async def on_result(_t, msg):
-        result_holder.update(msg)
-        done.set()
+        await bus.subscribe(topics.RESULT_TOPICS["camera"], on_result)
 
-    await bus.subscribe(topics.RESULT_TOPICS["camera"], on_result)
+        # camera index 999 ensures _camera_available() returns False
+        with patch("app.agents.camera_agent.settings") as mock_settings:
+            mock_settings.camera_index = 999
+            mock_settings.get_camera_index.return_value = 999
+            mock_settings.demo_mode = True
+            msg = TaskMessage(task_id="t-cam", subtask_id="s-cam",
+                              source_agent="master", target_agent="camera",
+                              action="capture_and_extract_document", payload={})
+            await bus.publish(topics.TASK_TOPICS["camera"], msg.model_dump())
+            await asyncio.wait_for(done.wait(), timeout=15)
 
-    # camera index 999 ensures _camera_available() returns False
-    with patch("app.agents.camera_agent.settings") as mock_settings:
-        mock_settings.camera_index = 999
-        mock_settings.demo_mode = True
-        msg = TaskMessage(task_id="t-cam", subtask_id="s-cam",
-                          source_agent="master", target_agent="camera",
-                          action="capture_and_extract_document", payload={})
-        await bus.publish(topics.TASK_TOPICS["camera"], msg.model_dump())
-        await asyncio.wait_for(done.wait(), timeout=15)
-
-    # Should still complete even without webcam
-    assert result_holder["status"] == "completed"
-    assert result_holder["agent"] == "camera"
+        # Should still complete even without webcam
+        assert result_holder["status"] == "completed"
+        assert result_holder["agent"] == "camera"
+    finally:
+        await agent.stop()
+        await bus.disconnect()
 
 
 # ── OCR fallback (no tesseract → mock engine) ────────────────────────────────
@@ -65,8 +69,6 @@ def test_ocr_falls_back_to_mock_when_tesseract_unavailable():
     """run_ocr() must return a valid result regardless of tesseract installation."""
     import shutil
     with patch.object(shutil, "which", return_value=None):
-        # Re-import to get fresh _TESSERACT_AVAILABLE=False state isn't feasible
-        # so we test the mock branch directly through the module's current state.
         pass
     # The OCR module is already loaded; check it returns something usable
     result = run_ocr(b"\x89PNG\r\n\x1a\n" + b"\x00" * 100)  # invalid but non-empty bytes
@@ -91,35 +93,40 @@ def test_ocr_mock_returns_expected_student_fields():
 async def test_mqtt_falls_back_to_inprocess_when_broker_unreachable():
     """MQTTBus must not crash when broker is unreachable; falls back silently."""
     bus = MQTTBus(client_id="test-fallback")
-    # Force connect to a definitely unreachable port
-    with patch("app.communication.mqtt_client.settings") as m:
-        m.mqtt_host = "127.0.0.1"
-        m.mqtt_port = 19999  # nothing listening
-        await bus.connect()
-    assert bus.is_connected()   # fallback = True counts as connected
-    assert bus._fallback is True
+    try:
+        with patch("app.communication.mqtt_client.settings") as m:
+            m.mqtt_host = "127.0.0.1"
+            m.mqtt_port = 19999  # nothing listening
+            await bus.connect()
+        assert bus.is_connected()   # fallback = True counts as connected
+        assert bus._fallback is True
+    finally:
+        await bus.disconnect()
 
 
 @pytest.mark.asyncio
 async def test_mqtt_publish_and_receive_via_fallback():
     """Messages should flow via in-process bus even when real broker is absent."""
     bus = MQTTBus(client_id="test-fallback-msg")
-    with patch("app.communication.mqtt_client.settings") as m:
-        m.mqtt_host = "127.0.0.1"
-        m.mqtt_port = 19999
-        await bus.connect()
+    try:
+        with patch("app.communication.mqtt_client.settings") as m:
+            m.mqtt_host = "127.0.0.1"
+            m.mqtt_port = 19999
+            await bus.connect()
 
-    received = {}
-    done = asyncio.Event()
+        received = {}
+        done = asyncio.Event()
 
-    async def handler(topic, payload):
-        received.update(payload)
-        done.set()
+        async def handler(topic, payload):
+            received.update(payload)
+            done.set()
 
-    await bus.subscribe("test/topic", handler)
-    await bus.publish("test/topic", {"hello": "world"})
-    await asyncio.wait_for(done.wait(), timeout=3)
-    assert received["hello"] == "world"
+        await bus.subscribe("test/topic", handler)
+        await bus.publish("test/topic", {"hello": "world"})
+        await asyncio.wait_for(done.wait(), timeout=3)
+        assert received["hello"] == "world"
+    finally:
+        await bus.disconnect()
 
 
 # ── Mobile simulator (no ADB) ────────────────────────────────────────────────
@@ -177,21 +184,25 @@ async def test_mobile_agent_uses_simulator_when_no_adb():
         agent = MobileAgent(bus, agent_id="mobile-sim-test")
         await agent.start()
 
-    result_holder = {}
-    done = asyncio.Event()
+    try:
+        result_holder = {}
+        done = asyncio.Event()
 
-    async def on_result(_t, msg):
-        result_holder.update(msg)
-        done.set()
+        async def on_result(_t, msg):
+            result_holder.update(msg)
+            done.set()
 
-    await bus.subscribe(topics.RESULT_TOPICS["mobile"], on_result)
-    msg = TaskMessage(task_id="t-mob", subtask_id="s-mob",
-                      source_agent="master", target_agent="mobile",
-                      action="open_student_form", payload={})
-    await bus.publish(topics.TASK_TOPICS["mobile"], msg.model_dump())
-    await asyncio.wait_for(done.wait(), timeout=10)
-    assert result_holder["status"] == "completed"
-    assert result_holder["result"]["screen"] == "student_form"
+        await bus.subscribe(topics.RESULT_TOPICS["mobile"], on_result)
+        msg = TaskMessage(task_id="t-mob", subtask_id="s-mob",
+                          source_agent="master", target_agent="mobile",
+                          action="open_student_form", payload={})
+        await bus.publish(topics.TASK_TOPICS["mobile"], msg.model_dump())
+        await asyncio.wait_for(done.wait(), timeout=10)
+        assert result_holder["status"] == "completed"
+        assert result_holder["result"]["screen"] == "student_form"
+    finally:
+        await agent.stop()
+        await bus.disconnect()
 
 
 # ── Agent timeout (master retries then fails) ─────────────────────────────────
@@ -204,26 +215,24 @@ async def test_master_marks_task_failed_when_agent_never_responds():
     await bus.connect()
 
     from app.agents.master_agent import MasterAgent
-    from app.config import settings
 
     master = MasterAgent(bus)
-    # No camera/laptop/mobile agents started → no results will arrive
+    try:
+        with patch("app.agents.master_agent.settings") as ms:
+            ms.max_task_retries = 0   # no retries
+            ms.demo_mode = True
 
-    # Use very short timeout for testing
-    with patch("app.agents.master_agent.settings") as ms:
-        ms.max_task_retries = 0   # no retries
-        ms.demo_mode = True
+            async def fast_timeout(coro, timeout):
+                coro.close()
+                raise asyncio.TimeoutError()
 
-        # Patch asyncio.wait_for to simulate immediate timeout
-        original_wait = asyncio.wait_for
+            with patch("app.agents.master_agent.asyncio.wait_for", side_effect=fast_timeout):
+                result = await master.run_task("Capture the document.")
 
-        async def fast_timeout(coro, timeout):
-            raise asyncio.TimeoutError()
-
-        with patch("app.agents.master_agent.asyncio.wait_for", side_effect=fast_timeout):
-            result = await master.run_task("Capture the document.")
-
-    assert result["status"] == "FAILED"
+        assert result["status"] == "FAILED"
+    finally:
+        await master.stop()
+        await bus.disconnect()
 
 
 # ── Image preprocessing doesn't crash on edge cases ──────────────────────────

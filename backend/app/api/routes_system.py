@@ -59,7 +59,7 @@ async def hardware_status():
     }
 
     adb_found = _adb_available()
-    devices = list_devices() if adb_found else []
+    devices = list_devices(use_cache=True) if adb_found else []
     device_info = get_device_info(devices[0]) if devices else None
     mobile_status = {
         "mode": "real" if devices else "simulator",

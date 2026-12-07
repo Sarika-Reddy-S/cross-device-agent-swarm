@@ -25,7 +25,7 @@ async def get_agents():
                 a["device_mode"] = "demo"
                 a["device_info"] = {"browser": "Unavailable"}
         elif a["type"] == "mobile":
-            devices = list_devices()
+            devices = list_devices(use_cache=True)
             a["device_mode"] = "real" if devices else "simulator"
             a["device_info"] = get_device_info(devices[0]) if devices else {"device": "Mobile Simulator"}
     return agents
@@ -41,7 +41,7 @@ async def get_agent(agent_id: str):
 
 @router.get("/mobile/devices")
 async def mobile_devices():
-    devices = list_devices()
+    devices = list_devices(use_cache=True)
     device_info = [get_device_info(d) for d in devices]
     return {
         "devices": devices,

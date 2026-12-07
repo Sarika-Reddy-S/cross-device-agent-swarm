@@ -187,14 +187,15 @@ Full interactive docs: `GET /docs` (Swagger UI) once the backend is running.
 | Method | Path | Description |
 |---|---|---|
 | GET | `/health` | Liveness check |
-| GET | `/system/status` | MQTT/AI/vision/DB status + performance metrics |
-| GET | `/agents` | Agent registry (status, capabilities, last seen) |
+| GET | `/system/status` | MQTT/AI/vision/DB status + performance metrics (`last_ocr`) |
+| GET | `/system/hardware` | Live hardware detection snapshot (camera, desktop, mobile, MQTT, master) |
+| GET | `/agents` | Agent registry (status, capabilities, last seen, device mode) |
 | GET | `/agents/{agent_id}` | Single agent |
-| POST | `/tasks` | `{"request": "..."}` → plans, executes, returns the completed task |
+| POST | `/tasks` | `{"request": "..."}` → creates task, returns ID immediately, executes asynchronously |
 | GET | `/tasks` | List tasks |
-| GET | `/tasks/{task_id}` | Task + subtasks + result |
-| POST | `/tasks/{task_id}/cancel` | Cancel a task |
-| POST | `/tasks/{task_id}/retry` | Re-run the same request |
+| GET | `/tasks/{task_id}` | Task + subtasks + extracted fields + verification + result |
+| POST | `/tasks/{task_id}/cancel` | Cancel an active task and its pending/running subtasks |
+| POST | `/tasks/{task_id}/retry` | Re-run the same request asynchronously |
 | GET | `/tasks/{task_id}/events` | Event log for a task |
 | GET | `/tasks/{task_id}/subtasks` | Subtasks only |
 | POST | `/camera/capture` | Direct camera-agent call (bypasses Master) |
@@ -203,6 +204,7 @@ Full interactive docs: `GET /docs` (Swagger UI) once the backend is running.
 | POST | `/mobile/connect` | Attempt device connection |
 | GET | `/mobile/simulator/state` | Current simulated Android screen/state |
 | GET | `/laptop/status` | Whether Playwright is installed |
+| GET | `/camera/status` | Cached camera probe mode and index |
 | GET | `/logs` | Recent structured log/event entries |
 | WS | `/ws/tasks/{task_id}` | Live event stream for one task |
 
@@ -225,37 +227,27 @@ unique `message_id`, a correlating `task_id`/`subtask_id`, `timestamp`,
 
 ```bash
 cd backend
-pytest tests/ -v
+..\.venv\Scripts\python.exe -m pytest tests/ -v
 ```
 
-**Actual result from this build (24/24 passing):**
+**Verified result (89/89 passing, 0 pending async task warnings):**
 
-```text
-tests/e2e/test_full_workflow.py::test_document_to_mobile_form_full_acceptance_scenario PASSED
-tests/e2e/test_full_workflow.py::test_document_only_workflow PASSED
-tests/e2e/test_full_workflow.py::test_document_to_website_workflow PASSED
-tests/integration/test_agent_mqtt.py::test_master_to_camera_over_mqtt PASSED
-tests/integration/test_agent_mqtt.py::test_master_to_laptop_over_mqtt PASSED
-tests/integration/test_agent_mqtt.py::test_master_to_mobile_over_mqtt PASSED
-tests/unit/test_agent_registry.py (1 test) PASSED
-tests/unit/test_message_schema.py (3 tests) PASSED
-tests/unit/test_ocr_and_parser.py (2 tests) PASSED
-tests/unit/test_task_planner.py (7 tests) PASSED
-tests/unit/test_verification_logic.py (5 tests) PASSED
-======================= 24 passed in ~6s =======================
-```
+- `tests/e2e/test_full_workflow.py` (3 tests) — PASSED
+- `tests/integration/test_agent_mqtt.py` (3 tests) — PASSED
+- `tests/integration/test_api_endpoints.py` (18 tests) — PASSED
+- `tests/integration/test_failure_recovery.py` (12 tests) — PASSED
+- `tests/unit/test_agent_registry.py` (1 test) — PASSED
+- `tests/unit/test_hardware_detection.py` (18 tests) — PASSED
+- `tests/unit/test_message_schema.py` (3 tests) — PASSED
+- `tests/unit/test_ocr_and_parser.py` (2 tests) — PASSED
+- `tests/unit/test_phase1_fixes.py` (17 tests) — PASSED
+- `tests/unit/test_task_planner.py` (7 tests) — PASSED
+- `tests/unit/test_verification_logic.py` (5 tests) — PASSED
 
-The e2e tests run the exact final-acceptance-test scenario from spec §38,
-fully without physical hardware, over the same `MQTTBus` code path used
-against a real broker. Integration tests were additionally run manually
-against a **real Mosquitto broker** (not just the fallback bus) via the live
-`POST /tasks` endpoint — see Test Results below.
-
-Known cosmetic-only warnings on teardown: pending `_status_loop()` asyncio
-tasks and a `RuntimeError: Event loop is closed` from paho's background
-thread after the test event loop closes. These don't affect assertions or
-pass/fail status; a production hardening pass would add explicit
-`agent.stop()`/task-cancellation on shutdown.
+Frontend verification (`cd frontend`):
+- `npx tsc -b --noEmit` — PASSED (0 errors)
+- `npm run lint` (`oxlint`) — PASSED (0 warnings, 0 errors)
+- `npm run build` (`vite build`) — PASSED
 
 ## Troubleshooting
 
@@ -281,32 +273,23 @@ dashboard; retries use exponential backoff (1s/2s/4s) capped at
 `MAX_TASK_RETRIES`; secrets live only in `.env` (never committed — see
 `.env.example`).
 
-## Known Limitations (honest, not tested-and-passing)
+## Known Limitations (verified honestly)
 
-- **Frontend was built and served, and manually verified to load and reach
-  the live API** (`/agents`, `/system/status` respond through the browser
-  origin), but I did not perform full interactive UI testing of every page
-  in this sandbox (no browser automation tool available here). The pages,
-  types, and API calls compile and the backend endpoints they call are all
-  individually tested and passing.
-- **Docker Compose was YAML-validated but not run** — no Docker daemon in
-  this sandbox. Backend and frontend were run and tested directly instead.
-- **Playwright real browser automation** could not be exercised end-to-end
-  here because Chromium's binary download is blocked by this sandbox's
-  network egress allowlist. The code path is real Playwright automation
-  with DOM screenshots/selectors; it falls back to a labeled `"simulated"`
-  result rather than crashing or lying about success. It should work with
-  a real browser wherever `playwright install chromium` can reach its CDN.
-- **Real webcam / real Android device / real Ollama** were not available in
-  this sandbox, so those specific hardware paths are implemented but
-  untested against real hardware — only their simulator/mock counterparts
-  were exercised.
-- **PaddleOCR** was not installed (Tesseract was used instead, per the "OCR
-  using PaddleOCR **or** Tesseract" spec wording) — Tesseract was already
-  present and gave clean real OCR results on the sample document.
-- The rule-based `task_decomposer.py` is intentionally simple (keyword +
-  word-boundary matching, not an LLM) since it's the always-available
-  `MockProvider` path; `LLMProvider`/`OllamaProvider` is wired up and ready
-  to refine plans once a local model is reachable, but that refinement
-  step isn't implemented — today Ollama is only used for vision, not
-  planning.
+- **Docker Compose (`docker-compose.yml` & Dockerfiles)** were updated (fixing the
+  `/app/demo` mount and build-time `VITE_API_URL` arg) and validated via YAML
+  parsing, but `docker compose up --build` could not be executed in this
+  environment (`docker compose` CLI subcommand / daemon unavailable).
+- **Physical Android device** was not attached on USB (`adb` 1.0.41 is installed
+  at `%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe`), so real-device ADB
+  execution paths (`screencap`, `uiautomator` XML focus/tap/verify) were
+  verified via mocked unit tests while end-to-end flows exercised `MobileSimulator`.
+- **Tesseract OCR and Ollama** binaries are not installed on this host, so OCR
+  and LLM/vision planning fell back to their deterministic mock/rule-based
+  providers during live runs (`plan_task_async` with `OllamaProvider` was
+  unit-tested with a mock `LLMProvider`).
+- **Playwright real browser automation** was verified against `https://example.com`
+  (via `validate_real_hardware.py` outside sandbox) and against a local HTTP
+  search page inside `test_document_to_website_workflow`.
+- **Interactive browser UI clicking** was not run manually across every tab,
+  though `tsc -b`, `oxlint`, `vite build`, backend API/WS endpoints, and CORS
+  live server startup/shutdown were all verified.

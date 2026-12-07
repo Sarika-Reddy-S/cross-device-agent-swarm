@@ -16,7 +16,10 @@ class MobileAgent(BaseAgent):
 
     async def execute_action(self, action: str, payload: dict) -> dict:
         if action == "open_student_form":
-            return await self.android.execute("launch_app", {"app_name": "StudentRegistration"})
+            res = await self.android.execute("launch_app", payload)
+            if res.get("status") == "failed":
+                raise RuntimeError(res.get("error") or "failed to open student form")
+            return res
         if action == "fill_student_form":
             if payload.get("extraction_failed"):
                 raise RuntimeError(payload.get("error") or "extraction failed; refusing to fill form")
@@ -40,8 +43,12 @@ class MobileAgent(BaseAgent):
             for field, value in fields.items():
                 if value:
                     last = await self.android.execute("type_text", {"field": field, "text": value})
+                    if isinstance(last, dict) and last.get("status") == "failed":
+                        raise RuntimeError(last.get("error") or f"failed to enter field '{field}'")
                     entered[field] = value
             submit = await self.android.execute("tap", {"target": "submit"})
+            if isinstance(submit, dict) and submit.get("status") == "failed":
+                raise RuntimeError(submit.get("error") or "failed to tap submit")
             form_fields = last.get("form_fields") if isinstance(last, dict) else None
             if self.android.real_device:
                 form_fields = dict(self.android._real_fields)

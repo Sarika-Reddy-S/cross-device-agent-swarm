@@ -1,5 +1,3 @@
-version: "3.9"
-
 services:
   mqtt:
     image: eclipse-mosquitto:2
@@ -20,7 +18,7 @@ services:
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
     volumes:
       - backend_data:/app/data
-      - ./demo:/app/../demo:ro
+      - ./demo:/app/demo:ro
     depends_on:
       - mqtt
     # Camera/ADB access requires host devices; run the backend on the host
@@ -29,11 +27,12 @@ services:
     #   - "/dev/video0:/dev/video0"
 
   frontend:
-    build: ./frontend
+    build:
+      context: ./frontend
+      args:
+        VITE_API_URL: http://localhost:8000
     ports:
       - "4173:4173"
-    environment:
-      - VITE_API_URL=http://localhost:8000
     depends_on:
       - backend
 

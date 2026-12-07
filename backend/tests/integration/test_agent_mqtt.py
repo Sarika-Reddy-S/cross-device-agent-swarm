@@ -42,11 +42,14 @@ async def test_master_to_camera_over_mqtt():
     await bus.connect()  # broker unreachable in test env -> fallback bus, same code path
     agent = CameraAgent(bus, agent_id="camera-test")
     await agent.start()
-
-    result = await _dispatch_and_wait(bus, "camera", "capture_and_extract_document", {})
-    assert result["status"] == "completed"
-    assert result["agent"] == "camera"
-    assert "fields" in result["result"]
+    try:
+        result = await _dispatch_and_wait(bus, "camera", "capture_and_extract_document", {})
+        assert result["status"] == "completed"
+        assert result["agent"] == "camera"
+        assert "fields" in result["result"]
+    finally:
+        await agent.stop()
+        await bus.disconnect()
 
 
 @pytest.mark.asyncio
@@ -61,15 +64,18 @@ async def test_master_to_laptop_over_mqtt():
     await bus.connect()
     agent = LaptopAgent(bus, agent_id="laptop-test")
     await agent.start()
+    try:
+        fast_browser_result = {"status": "simulated", "reason": "mocked for MQTT path test",
+                               "action": "search_web", "url": "https://example.com"}
+        with patch.object(agent.browser, "execute", new=AsyncMock(return_value=fast_browser_result)):
+            result = await _dispatch_and_wait(bus, "laptop", "search_web", {})
 
-    fast_browser_result = {"status": "simulated", "reason": "mocked for MQTT path test",
-                           "action": "search_web", "url": "https://example.com"}
-    with patch.object(agent.browser, "execute", new=AsyncMock(return_value=fast_browser_result)):
-        result = await _dispatch_and_wait(bus, "laptop", "search_web", {})
-
-    assert result["agent"] == "laptop"
-    assert result["status"] == "completed"
-    assert result["result"]["status"] in ("completed", "simulated", "blocked")
+        assert result["agent"] == "laptop"
+        assert result["status"] == "completed"
+        assert result["result"]["status"] in ("completed", "simulated", "blocked")
+    finally:
+        await agent.stop()
+        await bus.disconnect()
 
 
 @pytest.mark.asyncio
@@ -78,8 +84,11 @@ async def test_master_to_mobile_over_mqtt():
     await bus.connect()
     agent = MobileAgent(bus, agent_id="mobile-test")
     await agent.start()
-
-    result = await _dispatch_and_wait(bus, "mobile", "open_student_form", {})
-    assert result["agent"] == "mobile"
-    assert result["status"] == "completed"
-    assert result["result"]["screen"] == "student_form"
+    try:
+        result = await _dispatch_and_wait(bus, "mobile", "open_student_form", {})
+        assert result["agent"] == "mobile"
+        assert result["status"] == "completed"
+        assert result["result"]["screen"] == "student_form"
+    finally:
+        await agent.stop()
+        await bus.disconnect()

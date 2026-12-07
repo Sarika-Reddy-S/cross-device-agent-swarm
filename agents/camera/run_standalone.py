@@ -21,7 +21,11 @@ async def main():
     agent = CameraAgent(bus, agent_id="camera-01")
     await agent.start()
     print("Camera agent running standalone. Ctrl+C to stop.")
-    await asyncio.Event().wait()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await agent.stop()
+        await bus.disconnect()
 
 
 if __name__ == "__main__":

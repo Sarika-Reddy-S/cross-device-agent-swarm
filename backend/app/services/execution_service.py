@@ -33,6 +33,31 @@ def finish_execution(execution_id: str, status: str):
         db.close()
 
 
+def _last_ocr_summary(db) -> dict | None:
+    import json
+    from ..models.task import Subtask
+
+    rows = (
+        db.query(Subtask)
+        .filter(Subtask.agent == "camera", Subtask.output.isnot(None))
+        .order_by(Subtask.completed_at.desc(), Subtask.created_at.desc())
+        .limit(10)
+        .all()
+    )
+    for row in rows:
+        try:
+            out = json.loads(row.output) if row.output else None
+        except (TypeError, ValueError):
+            continue
+        if isinstance(out, dict) and "confidence" in out:
+            return {
+                "confidence": out.get("confidence"),
+                "engine": out.get("ocr_engine"),
+                "ocr_mode": out.get("ocr_mode"),
+            }
+    return None
+
+
 def metrics_summary() -> dict:
     db = SessionLocal()
     try:
@@ -48,6 +73,7 @@ def metrics_summary() -> dict:
             "failed": len(failed),
             "success_rate": (len(completed) / total) if total else 0.0,
             "avg_latency_ms": round(avg, 2),
+            "last_ocr": _last_ocr_summary(db),
         }
     finally:
         db.close()

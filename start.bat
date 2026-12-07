@@ -68,7 +68,7 @@ popd
 
 REM --- Start backend in new window ------------------------------------------
 echo [INFO] Starting backend on http://localhost:8000 ...
-start "AgentSwarm-Backend" cmd /k "cd /d %BACKEND% && set DEMO_MODE=true&& %VENV_UV% app.main:app --host 0.0.0.0 --port 8000"
+start "AgentSwarm-Backend" cmd /k "cd /d %BACKEND% && %VENV_UV% app.main:app --host 0.0.0.0 --port 8000"
 
 REM --- Wait for backend to be ready -----------------------------------------
 timeout /t 4 /nobreak >nul

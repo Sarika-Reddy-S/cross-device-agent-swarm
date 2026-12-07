@@ -15,13 +15,13 @@ import logging
 from ..communication.mqtt_client import MQTTBus
 from ..communication import topics
 from ..communication.message_schema import TaskMessage, StatusMessage
-from ..planner.task_planner import plan_task
+from ..planner.task_planner import plan_task_async
 from ..planner.action_planner import PlanValidationError
 from ..services import task_service, execution_service, agent_service
 from ..services.event_bus import event_bus
 from ..services.verification_service import verify_result
 from ..config import settings
-from .base_agent import STATUS_BUSY, STATUS_CONNECTING, STATUS_OFFLINE, STATUS_READY, STATUS_ERROR
+from .base_agent import STATUS_BUSY, STATUS_CONNECTING, STATUS_OFFLINE, STATUS_READY
 
 logger = logging.getLogger("master")
 
@@ -38,9 +38,12 @@ class MasterAgent:
         self.status = STATUS_OFFLINE
         # subtask_id -> asyncio.Event fired when a result arrives
         self._pending: dict[str, asyncio.Event] = {}
+        self._pending_by_task: dict[str, set[str]] = {}
         self._last_result: dict[str, dict] = {}
         self._exec_ids: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task] = set()
+        self._task_runners: dict[str, asyncio.Task] = {}
+        self._cancelled_tasks: set[str] = set()
         self._running = False
 
     def _idle_status(self) -> str:
@@ -64,12 +67,20 @@ class MasterAgent:
     async def stop(self):
         self._running = False
         self.status = STATUS_OFFLINE
+        for tid in list(self._task_runners.keys()):
+            self._cancelled_tasks.add(tid)
+            for sid in list(self._pending_by_task.get(tid, ())):
+                ev = self._pending.get(sid)
+                if ev:
+                    ev.set()
         pending = list(self._bg_tasks)
         for t in pending:
             t.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
         self._bg_tasks.clear()
+        self._task_runners.clear()
+        task_service.fail_orphaned_tasks("interrupted by server shutdown")
         if self.bus is not None:
             for agent_type in ("camera", "laptop", "mobile"):
                 try:
@@ -80,6 +91,8 @@ class MasterAgent:
         logger.info("master agent stopped")
 
     async def _publish_status(self):
+        if self.bus is None:
+            return
         msg = StatusMessage(
             agent_id=self.agent_id,
             agent_type=self.agent_type,
@@ -89,10 +102,18 @@ class MasterAgent:
         )
         await self.bus.publish(topics.status_topic("master"), msg.model_dump())
 
-    def spawn(self, coro) -> asyncio.Task:
-        task = asyncio.create_task(coro, name="master-execute")
+    def spawn(self, coro, *, task_id: str | None = None) -> asyncio.Task:
+        task = asyncio.create_task(coro, name=f"master-execute-{task_id or 'task'}")
         self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        if task_id:
+            self._task_runners[task_id] = task
+
+        def _done(t: asyncio.Task):
+            self._bg_tasks.discard(t)
+            if task_id and self._task_runners.get(task_id) is t:
+                self._task_runners.pop(task_id, None)
+
+        task.add_done_callback(_done)
         return task
 
     async def _on_status(self, _topic: str, payload: dict):
@@ -107,43 +128,89 @@ class MasterAgent:
         if ev:
             ev.set()
 
+    def _is_cancelled(self, task_id: str) -> bool:
+        if task_id in self._cancelled_tasks:
+            return True
+        t = task_service.get_task(task_id)
+        return bool(t and t.get("status") == "CANCELLED")
+
+    async def cancel_task(self, task_id: str) -> dict | None:
+        task = task_service.get_task(task_id)
+        if not task:
+            return None
+        if task["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+            return task
+        self._cancelled_tasks.add(task_id)
+        task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
+        task_service.cancel_pending_subtasks(task_id, error="cancelled by user")
+        for sid in list(self._pending_by_task.get(task_id, ())):
+            ev = self._pending.get(sid)
+            if ev:
+                ev.set()
+        runner = self._task_runners.get(task_id)
+        if runner is not None and not runner.done():
+            runner.cancel()
+        await event_bus.emit(task_id, "master", "task_cancelled", "task cancelled by user", level="WARN")
+        return task_service.get_task(task_id)
+
     async def run_task(self, user_request: str) -> dict:
         """Create + execute to completion (used by tests and internal callers)."""
         task = task_service.create_task(user_request)
-        await self._execute_task(task.id)
+        runner = asyncio.current_task()
+        if runner is not None:
+            self._task_runners[task.id] = runner
+        try:
+            await self._execute_task(task.id)
+        finally:
+            if self._task_runners.get(task.id) is runner:
+                self._task_runners.pop(task.id, None)
         return task_service.get_task(task.id)
 
     def begin_task(self, user_request: str) -> dict:
         """Create the task row immediately and execute in the background."""
         task = task_service.create_task(user_request)
-        self.spawn(self._guarded_execute(task.id))
+        self.spawn(self._guarded_execute(task.id), task_id=task.id)
         return task_service.get_task(task.id)
 
     def begin_existing(self, task_id: str) -> dict:
-        self.spawn(self._guarded_execute(task_id))
+        self.spawn(self._guarded_execute(task_id), task_id=task_id)
         return task_service.get_task(task_id)
 
     async def _guarded_execute(self, task_id: str):
         try:
             await self._execute_task(task_id)
+        except asyncio.CancelledError:
+            task_service.cancel_pending_subtasks(task_id, error="cancelled by user")
+            task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
+            self.status = self._idle_status()
         except Exception as exc:  # noqa: BLE001
             logger.exception("background execution failed for %s", task_id)
             task_service.update_task_status(task_id, "FAILED", error=str(exc))
             await event_bus.emit(task_id, "master", "task_failed", str(exc), level="ERROR")
+            self.status = self._idle_status()
 
     async def _execute_task(self, task_id: str) -> dict:
         task = task_service.get_task(task_id)
         if not task:
             raise RuntimeError(f"task {task_id} not found")
+        if self._is_cancelled(task_id):
+            task_service.cancel_pending_subtasks(task_id)
+            return task_service.get_task(task_id)
+
         user_request = task["user_request"]
         self.status = STATUS_BUSY
         await event_bus.emit(task_id, "master", "task_created", "task created")
 
         try:
-            plan = plan_task(user_request)
+            plan = await plan_task_async(user_request)
         except PlanValidationError as exc:
             task_service.update_task_status(task_id, "FAILED", error=str(exc))
             await event_bus.emit(task_id, "master", "planning_failed", str(exc), level="ERROR")
+            self.status = self._idle_status()
+            return task_service.get_task(task_id)
+
+        if self._is_cancelled(task_id):
+            task_service.cancel_pending_subtasks(task_id)
             self.status = self._idle_status()
             return task_service.get_task(task_id)
 
@@ -151,45 +218,77 @@ class MasterAgent:
         await event_bus.emit(task_id, "master", "planning_complete",
                               f"decomposed into {len(plan['tasks'])} subtask(s)")
 
+        if self._is_cancelled(task_id):
+            task_service.cancel_pending_subtasks(task_id)
+            self.status = self._idle_status()
+            return task_service.get_task(task_id)
+
         task_service.update_task_status(task_id, "RUNNING")
         subtasks = {t["id"]: t for t in plan["tasks"]}
         completed: set[str] = set()
         failed = False
+        cancelled = False
 
-        while len(completed) < len(subtasks) and not failed:
-            ready = [
-                t for tid, t in subtasks.items()
-                if tid not in completed and all(dep in completed for dep in t.get("depends_on", []))
-            ]
-            if not ready:
-                failed = True
-                task_service.update_task_status(task_id, "FAILED", error="Dependency deadlock")
-                break
-
-            results = await asyncio.gather(*[self._run_subtask(task_id, t) for t in ready])
-            for tid, ok in zip([t["id"] for t in ready], results):
-                if ok:
-                    completed.add(tid)
-                else:
+        try:
+            while len(completed) < len(subtasks) and not failed and not cancelled:
+                if self._is_cancelled(task_id):
+                    cancelled = True
+                    break
+                ready = [
+                    t for tid, t in subtasks.items()
+                    if tid not in completed and all(dep in completed for dep in t.get("depends_on", []))
+                ]
+                if not ready:
                     failed = True
+                    task_service.update_task_status(task_id, "FAILED", error="Dependency deadlock")
+                    break
 
-        if failed:
-            task_service.update_task_status(task_id, "FAILED", error="one or more subtasks failed")
-            await event_bus.emit(task_id, "master", "task_failed", "task failed", level="ERROR")
-        else:
-            task_service.update_task_status(task_id, "VERIFYING")
-            await event_bus.emit(task_id, "master", "verifying", "verifying final state")
-            final_result = self._combine_results(task_id, subtasks)
-            task_service.update_task_status(task_id, "COMPLETED", result=final_result)
-            await event_bus.emit(task_id, "master", "task_completed", "task completed successfully")
+                results = await asyncio.gather(*[self._run_subtask(task_id, t) for t in ready])
+                if self._is_cancelled(task_id):
+                    cancelled = True
+                    break
+                for tid, ok in zip([t["id"] for t in ready], results):
+                    if ok:
+                        completed.add(tid)
+                    else:
+                        failed = True
 
-        self.status = self._idle_status()
+            if cancelled or self._is_cancelled(task_id):
+                task_service.cancel_pending_subtasks(task_id)
+                task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
+            elif failed:
+                task_service.update_task_status(task_id, "FAILED", error="one or more subtasks failed")
+                await event_bus.emit(task_id, "master", "task_failed", "task failed", level="ERROR")
+            else:
+                task_service.update_task_status(task_id, "VERIFYING")
+                await event_bus.emit(task_id, "master", "verifying", "verifying final state")
+                if self._is_cancelled(task_id):
+                    task_service.cancel_pending_subtasks(task_id)
+                    task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
+                else:
+                    final_result = self._combine_results(task_id, subtasks)
+                    if task_service.update_task_status(task_id, "COMPLETED", result=final_result):
+                        await event_bus.emit(task_id, "master", "task_completed", "task completed successfully")
+        except asyncio.CancelledError:
+            task_service.cancel_pending_subtasks(task_id)
+            task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
+            self.status = self._idle_status()
+            raise
+        finally:
+            self._pending_by_task.pop(task_id, None)
+            self._cancelled_tasks.discard(task_id)
+            self.status = self._idle_status()
+
         return task_service.get_task(task_id)
 
     async def _run_subtask(self, task_id: str, subtask: dict) -> bool:
         subtask_id = subtask["id"]
         agent = subtask["agent"]
         action = subtask["action"]
+        if self._is_cancelled(task_id):
+            task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
+            return False
+
         payload = self._build_payload(subtask, task_id)
 
         if payload.get("extraction_failed"):
@@ -200,98 +299,141 @@ class MasterAgent:
 
         task_service.update_subtask(subtask_id, status="RUNNING", input=payload)
         await event_bus.emit(task_id, agent, "subtask_started", f"{agent}: {action}")
+        self._pending_by_task.setdefault(task_id, set()).add(subtask_id)
 
-        for attempt in range(settings.max_task_retries + 1):
-            exec_id = execution_service.start_execution(task_id, subtask_id, agent, action)
-            ev = asyncio.Event()
-            self._pending[subtask_id] = ev
+        try:
+            for attempt in range(settings.max_task_retries + 1):
+                if self._is_cancelled(task_id):
+                    task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
+                    return False
 
-            msg = TaskMessage(task_id=task_id, subtask_id=subtask_id, source_agent="master",
-                               target_agent=agent, action=action, payload=payload, retry_count=attempt)
-            await self.bus.publish(topics.TASK_TOPICS[agent], msg.model_dump())
+                exec_id = execution_service.start_execution(task_id, subtask_id, agent, action)
+                ev = asyncio.Event()
+                self._pending[subtask_id] = ev
 
-            try:
-                await asyncio.wait_for(ev.wait(), timeout=25)
-            except asyncio.TimeoutError:
+                msg = TaskMessage(task_id=task_id, subtask_id=subtask_id, source_agent="master",
+                                  target_agent=agent, action=action, payload=payload, retry_count=attempt)
+                await self.bus.publish(topics.TASK_TOPICS[agent], msg.model_dump())
+
+                try:
+                    await asyncio.wait_for(ev.wait(), timeout=25)
+                except asyncio.TimeoutError:
+                    self._pending.pop(subtask_id, None)
+                    execution_service.finish_execution(exec_id, "failed")
+                    if self._is_cancelled(task_id):
+                        task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
+                        return False
+                    await event_bus.emit(task_id, agent, "subtask_timeout",
+                                         f"{agent}:{action} timed out (attempt {attempt+1})", level="WARN")
+                    if attempt < settings.max_task_retries:
+                        task_service.update_subtask(subtask_id, status="RETRYING", retry_count=str(attempt + 1))
+                        await asyncio.sleep(RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)])
+                        continue
+                    task_service.update_subtask(subtask_id, status="FAILED", error="timeout")
+                    return False
+
+                self._pending.pop(subtask_id, None)
+                if self._is_cancelled(task_id):
+                    execution_service.finish_execution(exec_id, "cancelled")
+                    task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
+                    return False
+
+                result_msg = self._last_result.pop(subtask_id, {})
+                status = result_msg.get("status")
+
+                if status == "completed":
+                    execution_service.finish_execution(exec_id, "completed")
+                    verified, reason = verify_result(agent, action, result_msg.get("result", {}))
+                    if verified:
+                        task_service.update_subtask(subtask_id, status="COMPLETED", output=result_msg.get("result"))
+                        await event_bus.emit(task_id, agent, "subtask_completed",
+                                             f"{agent}:{action} completed ({reason})")
+                        return True
+                    await event_bus.emit(task_id, agent, "verification_failed",
+                                         f"{agent}:{action} failed verification ({reason})", level="WARN")
+                    status = "failed"  # fall through to retry logic
+
                 execution_service.finish_execution(exec_id, "failed")
-                await event_bus.emit(task_id, agent, "subtask_timeout",
-                                      f"{agent}:{action} timed out (attempt {attempt+1})", level="WARN")
-                if attempt < settings.max_task_retries:
-                    task_service.update_subtask(subtask_id, status="RETRYING", retry_count=str(attempt + 1))
+                error = result_msg.get("error") or (result_msg.get("result") or {}).get("error") or "unknown error"
+                if attempt < settings.max_task_retries and not self._is_cancelled(task_id):
+                    task_service.update_subtask(subtask_id, status="RETRYING", retry_count=str(attempt + 1),
+                                                 error=error)
+                    await event_bus.emit(task_id, agent, "subtask_retry",
+                                         f"{agent}:{action} failed, retrying ({error})", level="WARN")
                     await asyncio.sleep(RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)])
                     continue
-                task_service.update_subtask(subtask_id, status="FAILED", error="timeout")
+
+                if self._is_cancelled(task_id):
+                    task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
+                else:
+                    task_service.update_subtask(subtask_id, status="FAILED", error=error)
+                    await event_bus.emit(task_id, agent, "subtask_failed", f"{agent}:{action} failed: {error}",
+                                         level="ERROR")
                 return False
-
-            result_msg = self._last_result.pop(subtask_id, {})
-            status = result_msg.get("status")
-
-            if status == "completed":
-                execution_service.finish_execution(exec_id, "completed")
-                verified, reason = verify_result(agent, action, result_msg.get("result", {}))
-                if verified:
-                    task_service.update_subtask(subtask_id, status="COMPLETED", output=result_msg.get("result"))
-                    await event_bus.emit(task_id, agent, "subtask_completed",
-                                          f"{agent}:{action} completed ({reason})")
-                    return True
-                await event_bus.emit(task_id, agent, "verification_failed",
-                                      f"{agent}:{action} failed verification ({reason})", level="WARN")
-                status = "failed"  # fall through to retry logic
-
-            execution_service.finish_execution(exec_id, "failed")
-            error = result_msg.get("error", "unknown error")
-            if attempt < settings.max_task_retries:
-                task_service.update_subtask(subtask_id, status="RETRYING", retry_count=str(attempt + 1),
-                                             error=error)
-                await event_bus.emit(task_id, agent, "subtask_retry",
-                                      f"{agent}:{action} failed, retrying ({error})", level="WARN")
-                await asyncio.sleep(RETRY_BACKOFF[min(attempt, len(RETRY_BACKOFF) - 1)])
-                continue
-
-            task_service.update_subtask(subtask_id, status="FAILED", error=error)
-            await event_bus.emit(task_id, agent, "subtask_failed", f"{agent}:{action} failed: {error}",
-                                  level="ERROR")
-            return False
+        finally:
+            self._pending.pop(subtask_id, None)
+            if task_id in self._pending_by_task:
+                self._pending_by_task[task_id].discard(subtask_id)
 
         return False
 
     def _build_payload(self, subtask: dict, task_id: str) -> dict:
-        """Wires camera OCR output into the mobile form-fill payload.
+        """Wires planner parameters and camera OCR output into downstream payloads.
 
-        The same extracted values must flow through Master → MQTT → Mobile.
-        Missing extraction is reported as failure — never replaced with fixture data.
+        For fill_student_form: the exact extracted fields must flow through
+        Master -> MQTT -> Mobile; missing extraction is reported as failure.
+        For laptop actions (e.g. search_web): passes extracted fields/query context.
         """
         action = subtask["action"]
-        if action != "fill_student_form":
-            return {}
-        camera_output = None
+        agent = subtask["agent"]
+        base_payload = dict(subtask.get("payload") or {})
+
         task = task_service.get_task(task_id)
+        camera_output = None
         if task:
             for s in task["subtasks"]:
                 if s["agent"] == "camera" and s["output"]:
                     camera_output = s["output"]
                     break
         fields = (camera_output or {}).get("fields") or {}
-        missing = [k for k in REQUIRED_STUDENT_FIELDS if not fields.get(k)]
-        if missing:
+
+        if action == "fill_student_form":
+            missing = [k for k in REQUIRED_STUDENT_FIELDS if not fields.get(k)]
+            if missing:
+                return {
+                    "fields": {},
+                    "extraction_failed": True,
+                    "error": (
+                        f"No extracted student fields from camera OCR (missing {missing}). "
+                        "Refusing to substitute hardcoded student data."
+                    ),
+                    "ocr_mode": (camera_output or {}).get("ocr_mode"),
+                }
+            traced = {k: fields[k] for k in REQUIRED_STUDENT_FIELDS}
+            extra = {k: v for k, v in fields.items() if k not in traced}
+            traced.update(extra)
             return {
-                "fields": {},
-                "extraction_failed": True,
-                "error": (
-                    f"No extracted student fields from camera OCR (missing {missing}). "
-                    "Refusing to substitute hardcoded student data."
-                ),
+                **base_payload,
+                "fields": traced,
+                "source_task_id": task_id,
                 "ocr_mode": (camera_output or {}).get("ocr_mode"),
+                "ocr_engine": (camera_output or {}).get("ocr_engine"),
             }
-        traced = {k: fields[k] for k in REQUIRED_STUDENT_FIELDS}
-        extra = {k: v for k, v in fields.items() if k not in traced}
-        traced.update(extra)
-        return {
-            "fields": traced,
-            "source_task_id": task_id,
-            "ocr_mode": (camera_output or {}).get("ocr_mode"),
-            "ocr_engine": (camera_output or {}).get("ocr_engine"),
-        }
+
+        if agent == "laptop":
+            if fields:
+                base_payload.setdefault("extracted_fields", dict(fields))
+            if action == "search_web" and not base_payload.get("query"):
+                query = (
+                    fields.get("college")
+                    or fields.get("name")
+                    or (task or {}).get("user_request")
+                    or ""
+                ).strip()
+                if query:
+                    base_payload["query"] = query
+
+        return base_payload
 
     def _combine_results(self, task_id: str, subtasks: dict) -> dict:
         task = task_service.get_task(task_id)

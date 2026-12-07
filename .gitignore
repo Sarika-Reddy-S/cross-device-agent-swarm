@@ -1,8 +1,33 @@
+# Environment and secrets
+.env
+.env.*
+!.env.example
+!.env.template
+
+# Database files
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Certificates and private keys
+*.pem
+*.key
+*.p12
+*.pfx
+
+# Python
 __pycache__/
 *.pyc
 .venv/
-*.db
+
+# Frontend
 node_modules/
 dist/
+
+# Generated files
 screenshots/
-.env
+
+# Local temporary files
+cls

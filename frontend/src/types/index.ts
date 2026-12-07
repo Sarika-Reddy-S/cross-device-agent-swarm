@@ -22,24 +22,35 @@ export interface Subtask {
   retry_count: string;
 }
 
+export interface ExecutionModes {
+  camera?: string | null;
+  ocr?: string | null;
+  mobile?: string | null;
+}
+
 export interface Task {
   id: string;
   user_request: string;
   objective: string | null;
   status: string;
-  result: any;
+  result: Record<string, unknown> | null;
   error: string | null;
-  created_at: string;
-  updated_at: string;
+  created_at: string | null;
+  updated_at: string | null;
   completed_at: string | null;
   subtasks: Subtask[];
+  extracted_fields?: Record<string, string>;
+  mobile_payload?: Record<string, unknown> | null;
+  mobile_form_state?: Record<string, string> | null;
+  verification_result?: Record<string, unknown> | null;
+  execution_modes?: ExecutionModes;
 }
 
 export interface TaskSummary {
   id: string;
   user_request: string;
   status: string;
-  created_at: string;
+  created_at: string | null;
 }
 
 export interface HardwareDevice {
@@ -50,8 +61,8 @@ export interface HardwareDevice {
   connection?: string;
   adb_available?: boolean;
   devices?: string[];
-  device_info?: Record<string, any>;
-  info?: Record<string, any>;
+  device_info?: Record<string, any> | null;
+  info?: Record<string, any> | null;
 }
 
 export interface HardwareStatus {
@@ -60,6 +71,12 @@ export interface HardwareStatus {
   mobile: HardwareDevice;
   mqtt: HardwareDevice;
   master: HardwareDevice;
+}
+
+export interface OcrMetrics {
+  confidence: number | null;
+  engine: string | null;
+  ocr_mode: string | null;
 }
 
 export interface SystemStatus {
@@ -75,6 +92,7 @@ export interface SystemStatus {
     failed: number;
     success_rate: number;
     avg_latency_ms: number;
+    last_ocr?: OcrMetrics | null;
   };
   hardware?: HardwareStatus;
 }

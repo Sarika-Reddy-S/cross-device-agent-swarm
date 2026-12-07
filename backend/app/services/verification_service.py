@@ -15,8 +15,8 @@ def verify_result(agent: str, action: str, result: dict) -> tuple[bool, str]:
         ok = bool(result["verified"])
         return ok, "explicit verified flag" if ok else "explicit verified flag was false"
 
-    if result.get("status") == "failed":
-        return False, result.get("error", "action reported failed status")
+    if result.get("status") in ("failed", "blocked", "unavailable"):
+        return False, result.get("error") or result.get("reason") or f"action reported {result.get('status')} status"
 
     if "confidence" in result:
         ok = result["confidence"] >= CONFIDENCE_THRESHOLD

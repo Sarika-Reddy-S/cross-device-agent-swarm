@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { api, wsUrl } from "../api/client";
 import { Card } from "../components/Card";
 import { StatusBadge } from "../components/StatusBadge";
@@ -22,13 +22,21 @@ function modeLabel(mode?: string | null) {
   return mode.toUpperCase();
 }
 
-export function TaskDetail({ taskId, initial }: { taskId: string; initial?: Task }) {
+export function TaskDetail({
+  taskId,
+  initial,
+  onSelectTask,
+}: {
+  taskId: string;
+  initial?: Task;
+  onSelectTask?: (task: Task) => void;
+}) {
   const [task, setTask] = useState<Task | null>(initial ?? null);
   const [selectedSub, setSelectedSub] = useState<Subtask | null>(null);
   const [liveEvents, setLiveEvents] = useState<LiveEvent[]>([]);
   const [wsState, setWsState] = useState<"CONNECTING" | "LIVE" | "RECONNECTING">("CONNECTING");
-  const taskIdRef = useRef(taskId);
-  taskIdRef.current = taskId;
+  const [actionBusy, setActionBusy] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -39,7 +47,7 @@ export function TaskDetail({ taskId, initial }: { taskId: string; initial?: Task
     async function refreshFromApi() {
       try {
         const t = await api.task(taskId);
-        if (!cancelled) setTask(t as Task);
+        if (!cancelled) setTask(t);
         const events = await api.taskEvents(taskId);
         if (!cancelled && Array.isArray(events)) {
           setLiveEvents(events);
@@ -106,37 +114,95 @@ export function TaskDetail({ taskId, initial }: { taskId: string; initial?: Task
     };
   }, [taskId]);
 
-  const camera = task?.subtasks?.find((s) => s.agent === "camera");
-  const fill = task?.subtasks?.find((s) => s.action === "fill_student_form");
-  const verify = task?.subtasks?.find((s) => s.action === "verify_submission");
-  const extracted = task?.extracted_fields || camera?.output?.fields || {};
+  const subtasks = task?.subtasks ?? [];
+  const camera = subtasks.find((s) => s.agent === "camera");
+  const fill = subtasks.find((s) => s.action === "fill_student_form");
+  const verify = subtasks.find((s) => s.action === "verify_submission");
+  const extracted: Record<string, string> =
+    task?.extracted_fields && Object.keys(task.extracted_fields).length > 0
+      ? task.extracted_fields
+      : (camera?.output?.fields as Record<string, string> | undefined) || {};
   const modes = task?.execution_modes || {};
+  const isActive =
+    task != null && ["CREATED", "PLANNING", "RUNNING", "VERIFYING", "RETRYING"].includes(task.status);
+  const canRetry = task != null && ["FAILED", "CANCELLED"].includes(task.status);
 
   const pipeline = useMemo(() => {
     if (!task) return [];
-    return ["master", ...task.subtasks.map((s) => s.agent), "verifying", task.status];
+    return ["master", ...(task.subtasks ?? []).map((s) => s.agent), "verifying", task.status];
   }, [task]);
+
+  async function handleCancel() {
+    if (!task) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const updated = await api.cancelTask(task.id);
+      setTask(updated);
+    } catch (e: any) {
+      setActionError(e?.message || "Failed to cancel task");
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  async function handleRetry() {
+    if (!task) return;
+    setActionBusy(true);
+    setActionError(null);
+    try {
+      const retried = await api.retryTask(task.id);
+      if (onSelectTask) {
+        onSelectTask(retried);
+      } else {
+        setTask(retried);
+      }
+    } catch (e: any) {
+      setActionError(e?.message || "Failed to retry task");
+    } finally {
+      setActionBusy(false);
+    }
+  }
 
   if (!task) return <Card title="Live Execution">Loading task {taskId}…</Card>;
 
   return (
     <div className="space-y-4">
       <Card>
-        <div className="mb-2 flex items-center justify-between gap-2">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
           <div className="text-sm text-slate-400">
             Task ID: <span className="font-mono text-slate-200">{task.id}</span>
           </div>
           <div className="flex items-center gap-2">
+            {isActive && (
+              <button
+                onClick={handleCancel}
+                disabled={actionBusy}
+                className="rounded border border-red-500/40 bg-red-500/10 px-2.5 py-0.5 text-xs font-medium text-red-300 hover:bg-red-500/20 disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            )}
+            {canRetry && (
+              <button
+                onClick={handleRetry}
+                disabled={actionBusy}
+                className="rounded border border-indigo-500/40 bg-indigo-500/10 px-2.5 py-0.5 text-xs font-medium text-indigo-300 hover:bg-indigo-500/20 disabled:opacity-50"
+              >
+                Retry
+              </button>
+            )}
             <StatusBadge status={wsState} />
             <StatusBadge status={task.status} />
           </div>
         </div>
         <div className="text-sm">{task.user_request}</div>
+        {actionError && <div className="mt-2 text-xs text-red-400">{actionError}</div>}
         {task.error && <div className="mt-2 text-sm text-red-400">{task.error}</div>}
         <div className="mt-3 flex flex-wrap gap-2 text-xs">
-          <span className="rounded border border-white/10 px-2 py-1">Camera: {modeLabel(modes.camera || camera?.output?.mode)}</span>
-          <span className="rounded border border-white/10 px-2 py-1">OCR: {modeLabel(modes.ocr || camera?.output?.ocr_mode)}</span>
-          <span className="rounded border border-white/10 px-2 py-1">Mobile: {modeLabel(modes.mobile || fill?.output?.mode)}</span>
+          <span className="rounded border border-white/10 px-2 py-1">Camera: {modeLabel(modes.camera ?? camera?.output?.mode)}</span>
+          <span className="rounded border border-white/10 px-2 py-1">OCR: {modeLabel(modes.ocr ?? camera?.output?.ocr_mode)}</span>
+          <span className="rounded border border-white/10 px-2 py-1">Mobile: {modeLabel(modes.mobile ?? fill?.output?.mode)}</span>
         </div>
       </Card>
 
@@ -157,19 +223,19 @@ export function TaskDetail({ taskId, initial }: { taskId: string; initial?: Task
 
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         <Card title="Payload sent to Mobile Agent">
-          <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.mobile_payload || fill?.input || null, null, 2)}</pre>
+          <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.mobile_payload ?? fill?.input ?? null, null, 2)}</pre>
         </Card>
         <Card title="Mobile form state">
-          <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.mobile_form_state || fill?.output?.form_fields || null, null, 2)}</pre>
+          <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.mobile_form_state ?? fill?.output?.form_fields ?? null, null, 2)}</pre>
         </Card>
       </div>
 
       <Card title="Verification result">
-        <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.verification_result || verify?.output || null, null, 2)}</pre>
+        <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.verification_result ?? verify?.output ?? null, null, 2)}</pre>
       </Card>
 
       <Card title="Master Agent result">
-        <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.result, null, 2)}</pre>
+        <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.result ?? null, null, 2)}</pre>
       </Card>
 
       <Card title="Live Agent Monitor">

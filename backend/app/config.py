@@ -1,7 +1,11 @@
 """Central configuration, loaded from environment (.env)."""
 import os
+from pathlib import Path
 from pydantic import field_validator
-from pydantic_settings import BaseSettings
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_BACKEND_DIR = Path(__file__).resolve().parents[1]
 
 
 class Settings(BaseSettings):
@@ -22,6 +26,12 @@ class Settings(BaseSettings):
     max_task_retries: int = 3
     demo_mode: bool = True
 
+    model_config = SettingsConfigDict(
+        env_file=(str(_REPO_ROOT / ".env"), str(_BACKEND_DIR / ".env"), ".env"),
+        env_file_encoding="utf-8",
+        extra="ignore",
+    )
+
     @field_validator("demo_mode", "browser_headless", mode="before")
     @classmethod
     def strip_bool_str(cls, v):
@@ -31,6 +41,28 @@ class Settings(BaseSettings):
                 return True
             if v in ("false", "0", "f", "no", "n", "off"):
                 return False
+        return v
+
+    @field_validator("mqtt_port")
+    @classmethod
+    def validate_mqtt_port(cls, v: int) -> int:
+        if not (1 <= v <= 65535):
+            raise ValueError(f"mqtt_port must be between 1 and 65535, got {v}")
+        return v
+
+    @field_validator("max_task_retries")
+    @classmethod
+    def validate_retries(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError(f"max_task_retries must be >= 0, got {v}")
+        return v
+
+    @field_validator("ollama_base_url")
+    @classmethod
+    def validate_ollama_url(cls, v: str) -> str:
+        v = v.strip().rstrip("/")
+        if v and not (v.startswith("http://") or v.startswith("https://")):
+            raise ValueError(f"ollama_base_url must start with http:// or https://, got {v!r}")
         return v
 
     def get_camera_index(self) -> int | None:
@@ -59,10 +91,6 @@ class Settings(BaseSettings):
             if os.path.isfile(candidate):
                 return candidate
         return None
-
-    class Config:
-        env_file = ".env"
-        extra = "ignore"
 
 
 settings = Settings()

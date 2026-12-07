@@ -5,18 +5,32 @@ The simulator maintains an in-memory UI state machine (home -> app -> form ->
 success) that real actions (tap/type/back/home) mutate, so the dashboard can
 render a believable, clearly-labeled simulated device.
 
-New: resolves ADB path from config, supports swipe/find_element, Windows-safe
-screenshot paths.
+Real-device execution uses ADB with binary-safe screenshot capture and
+uiautomator XML parsing to locate/focus fields and tap targets—never falling
+back to the simulator mid-action when a real device is active.
 """
 from __future__ import annotations
 
 import logging
 import os
-import shutil
+import re
 import subprocess
+import time
+import xml.etree.ElementTree as ET
 from typing import Any
 
 logger = logging.getLogger("agent_swarm.android")
+
+_BOUNDS_RE = re.compile(r"\[(\d+),(\d+)\]\[(\d+),(\d+)\]")
+
+_FIELD_ALIASES: dict[str, tuple[str, ...]] = {
+    "name": ("name", "student_name", "student name", "full_name", "full name"),
+    "roll_number": ("roll_number", "roll number", "roll_no", "roll no", "roll"),
+    "college": ("college", "institution", "institute", "school"),
+    "branch": ("branch", "department", "dept", "stream", "course"),
+    "year": ("year", "semester", "sem"),
+    "submit": ("submit", "register", "save", "done", "confirm"),
+}
 
 
 def _get_adb_cmd() -> str | None:
@@ -29,25 +43,148 @@ def _adb_available() -> bool:
     return _get_adb_cmd() is not None
 
 
-def _run_adb(*args: str, timeout: int = 10) -> subprocess.CompletedProcess:
-    """Run an adb command using the resolved binary."""
+def _run_adb(*args: str, timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    """Run a text-output adb command using the resolved binary."""
     adb = _get_adb_cmd()
     if not adb:
         raise RuntimeError("ADB binary not found")
-    return subprocess.run([adb, *args], capture_output=True, text=True, timeout=timeout)
+    return subprocess.run(
+        [adb, *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=timeout,
+    )
 
 
-def list_devices() -> list[str]:
+def _run_adb_bytes(*args: str, timeout: int = 15) -> subprocess.CompletedProcess[bytes]:
+    """Run a binary-output adb command (e.g., exec-out screencap -p)."""
+    adb = _get_adb_cmd()
+    if not adb:
+        raise RuntimeError("ADB binary not found")
+    return subprocess.run(
+        [adb, *args],
+        capture_output=True,
+        text=False,
+        timeout=timeout,
+    )
+
+
+def _escape_adb_text(text: str) -> str:
+    """Escape text for `adb shell input text`."""
+    # Escape characters interpreted by Android's sh before input command
+    special = set(r'\&|;<>()$`"\'*?~#')
+    out: list[str] = []
+    for ch in text:
+        if ch == " ":
+            out.append("%s")
+        elif ch in special:
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _parse_bounds(bounds_str: str) -> tuple[int, int, int, int] | None:
+    m = _BOUNDS_RE.search(bounds_str or "")
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+
+
+def _find_ui_node(
+    xml_text: str,
+    selector: str,
+    *,
+    prefer_editable: bool = False,
+    prefer_clickable: bool = False,
+) -> dict[str, Any] | None:
+    """Locate a UI node in uiautomator XML by resource-id, text, content-desc, or hint."""
+    if not xml_text or not selector:
+        return None
+    try:
+        root = ET.fromstring(xml_text)
+    except ET.ParseError:
+        return None
+
+    key = selector.strip().lower()
+    candidates = _FIELD_ALIASES.get(key, (key,))
+    best: tuple[int, dict[str, Any]] | None = None
+
+    for node in root.iter("node"):
+        bounds = _parse_bounds(node.attrib.get("bounds", ""))
+        if not bounds:
+            continue
+        x1, y1, x2, y2 = bounds
+        if x2 <= x1 or y2 <= y1:
+            continue
+
+        attrs = {
+            "resource_id": (node.attrib.get("resource-id") or "").lower(),
+            "text": (node.attrib.get("text") or "").lower(),
+            "content_desc": (node.attrib.get("content-desc") or "").lower(),
+            "hint": (node.attrib.get("hint") or "").lower(),
+        }
+        cls_name = (node.attrib.get("class") or "").lower()
+        is_editable = "edittext" in cls_name or node.attrib.get("focusable") == "true"
+        is_clickable = node.attrib.get("clickable") == "true" or "button" in cls_name
+
+        score = 0
+        for cand in candidates:
+            rid_short = attrs["resource_id"].split("/")[-1]
+            if cand == rid_short or cand == attrs["text"] or cand == attrs["content_desc"] or cand == attrs["hint"]:
+                score = max(score, 100)
+            elif any(cand in v for v in attrs.values() if v):
+                score = max(score, 60)
+
+        if score == 0:
+            continue
+        if prefer_editable and is_editable:
+            score += 25
+        if prefer_clickable and is_clickable:
+            score += 25
+
+        info = {
+            "center": ((x1 + x2) // 2, (y1 + y2) // 2),
+            "bounds": bounds,
+            "resource_id": node.attrib.get("resource-id", ""),
+            "text": node.attrib.get("text", ""),
+            "content_desc": node.attrib.get("content-desc", ""),
+            "class": node.attrib.get("class", ""),
+        }
+        if best is None or score > best[0]:
+            best = (score, info)
+
+    return best[1] if best else None
+
+
+_DEVICES_CACHE: dict[str, Any] = {"ts": 0.0, "devices": []}
+_DEVICES_CACHE_TTL = 2.0
+
+
+def list_devices(*, use_cache: bool = False) -> list[str]:
+    now = time.monotonic()
+    if use_cache and (now - _DEVICES_CACHE["ts"]) < _DEVICES_CACHE_TTL:
+        return list(_DEVICES_CACHE["devices"])
     if not _adb_available():
+        _DEVICES_CACHE["ts"] = now
+        _DEVICES_CACHE["devices"] = []
         return []
     try:
-        out = _run_adb("devices")
-        lines = [l for l in out.stdout.splitlines()[1:] if l.strip()]
-        devices = []
-        for line in lines:
-            parts = line.split()
-            if len(parts) >= 2 and parts[1] == "device":
-                devices.append(parts[0])
+        out = _run_adb("devices", timeout=3)
+        rc = getattr(out, "returncode", 0)
+        if isinstance(rc, int) and rc != 0:
+            devices: list[str] = []
+        else:
+            lines = [l for l in out.stdout.splitlines()[1:] if l.strip()]
+            devices = []
+            for line in lines:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == "device":
+                    devices.append(parts[0])
+        _DEVICES_CACHE["ts"] = time.monotonic()
+        _DEVICES_CACHE["devices"] = list(devices)
         return devices
     except Exception:  # noqa: BLE001
         return []
@@ -147,14 +284,43 @@ class AndroidAutomation:
 
     def refresh_devices(self):
         """Re-check for connected devices (dynamic — USB devices can appear/disappear)."""
+        from ..config import settings
+
         previous = list(self.devices)
-        self.devices = list_devices()
+        detected = list_devices(use_cache=True)
+        if settings.android_device_id and settings.android_device_id in detected:
+            self.devices = [settings.android_device_id]
+        else:
+            self.devices = detected
         self.real_device = bool(self.devices)
         if self.devices != previous:
             if self.real_device:
                 logger.info("Real Android device(s) detected: %s", self.devices)
             else:
                 logger.info("No Android devices detected, using Mobile Simulator")
+
+    def _dump_ui_xml(self, device: str, timeout: int = 10) -> str:
+        dump = _run_adb("-s", device, "shell", "uiautomator", "dump", "/sdcard/ui_dump.xml", timeout=timeout)
+        if dump.returncode != 0:
+            raise RuntimeError(f"uiautomator dump failed: {(dump.stderr or dump.stdout).strip()}")
+        cat = _run_adb("-s", device, "shell", "cat", "/sdcard/ui_dump.xml", timeout=timeout)
+        if cat.returncode != 0:
+            raise RuntimeError(f"failed to read UI dump: {(cat.stderr or cat.stdout).strip()}")
+        return cat.stdout or ""
+
+    def _capture_screenshot(self, device: str, prefix: str, screenshots_dir: str) -> str:
+        os.makedirs(screenshots_dir, exist_ok=True)
+        path = os.path.join(screenshots_dir, f"{prefix}_{int(time.time() * 1000)}.png")
+        res = _run_adb_bytes("-s", device, "exec-out", "screencap", "-p", timeout=15)
+        if res.returncode != 0:
+            err = res.stderr.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"ADB screencap failed: {err or f'exit {res.returncode}'}")
+        raw = res.stdout or b""
+        if not raw.startswith(b"\x89PNG"):
+            raise RuntimeError("ADB screencap did not return valid PNG data")
+        with open(path, "wb") as f:
+            f.write(raw)
+        return path
 
     async def execute(self, action: str, payload: dict) -> dict[str, Any]:
         self.refresh_devices()
@@ -168,83 +334,162 @@ class AndroidAutomation:
         os.makedirs(screenshots_dir, exist_ok=True)
         try:
             if action == "screenshot":
-                import time
-                path = os.path.join(screenshots_dir, f"android_screenshot_{int(time.time())}.png")
-                result = _run_adb("-s", device, "exec-out", "screencap", "-p")
-                with open(path, "wb") as f:
-                    f.write(result.stdout.encode("latin-1") if isinstance(result.stdout, str) else result.stdout)
+                path = self._capture_screenshot(device, "android_screenshot", screenshots_dir)
                 return {"status": "completed", "screenshot": path, "device": device, "mode": "real"}
+
             if action == "launch_app":
                 pkg = payload.get("package", "com.example.studentregistration")
+                activity = payload.get("activity")
                 self._real_fields = {}
-                _run_adb("-s", device, "shell", "monkey", "-p", pkg, "1")
-                return {"status": "completed", "device": device, "mode": "real"}
+                if activity:
+                    res = _run_adb("-s", device, "shell", "am", "start", "-n", f"{pkg}/{activity}", timeout=10)
+                else:
+                    res = _run_adb(
+                        "-s", device, "shell", "monkey", "-p", pkg,
+                        "-c", "android.intent.category.LAUNCHER", "1", timeout=10,
+                    )
+                combined = f"{res.stdout}\n{res.stderr}".strip()
+                if res.returncode != 0 or "No activities found" in combined or "Error" in combined:
+                    return {
+                        "status": "failed",
+                        "device": device,
+                        "mode": "real",
+                        "package": pkg,
+                        "error": f"Failed to launch package '{pkg}': {combined or f'exit {res.returncode}'}",
+                    }
+                return {"status": "completed", "device": device, "mode": "real", "package": pkg}
+
             if action == "tap":
                 if "x" in payload and "y" in payload:
-                    _run_adb("-s", device, "shell", "input", "tap",
-                             str(payload["x"]), str(payload["y"]))
-                elif "target" in payload:
-                    # For named targets, use simulator logic for coordinate mapping
-                    return self._execute_simulated(action, payload)
-                return {"status": "completed", "device": device, "mode": "real"}
-            if action == "type_text" and "text" in payload:
-                text = payload["text"]
-                field = payload.get("field", "unknown")
-                self._real_fields[field] = text
-                adb_text = text.replace(" ", "%s")
-                _run_adb("-s", device, "shell", "input", "text", adb_text)
+                    x, y = int(payload["x"]), int(payload["y"])
+                    res = _run_adb("-s", device, "shell", "input", "tap", str(x), str(y), timeout=10)
+                    if res.returncode != 0:
+                        return {"status": "failed", "device": device, "mode": "real", "error": res.stderr.strip()}
+                    return {"status": "completed", "device": device, "mode": "real", "coords": [x, y]}
+                target = (payload.get("target") or payload.get("selector") or "").strip()
+                if not target:
+                    return {"status": "failed", "device": device, "mode": "real", "error": "tap requires x/y or target"}
+                xml_text = self._dump_ui_xml(device)
+                node = _find_ui_node(xml_text, target, prefer_clickable=True)
+                if not node:
+                    return {
+                        "status": "failed",
+                        "device": device,
+                        "mode": "real",
+                        "error": f"UI element '{target}' not found on connected device",
+                    }
+                cx, cy = node["center"]
+                res = _run_adb("-s", device, "shell", "input", "tap", str(cx), str(cy), timeout=10)
+                if res.returncode != 0:
+                    return {"status": "failed", "device": device, "mode": "real", "error": res.stderr.strip()}
                 return {
                     "status": "completed",
                     "device": device,
                     "mode": "real",
-                    "field": field,
-                    "text": text,
+                    "target": target,
+                    "coords": [cx, cy],
+                    "matched_node": node.get("resource_id") or node.get("text") or target,
+                }
+
+            if action == "type_text":
+                text = payload.get("text")
+                if text is None or text == "":
+                    return {"status": "failed", "device": device, "mode": "real", "error": "type_text requires non-empty text"}
+                field = payload.get("field") or payload.get("selector") or ""
+                focused_coords: list[int] | None = None
+                if "x" in payload and "y" in payload:
+                    cx, cy = int(payload["x"]), int(payload["y"])
+                    focused_coords = [cx, cy]
+                    tap_res = _run_adb("-s", device, "shell", "input", "tap", str(cx), str(cy), timeout=10)
+                    if tap_res.returncode != 0:
+                        return {"status": "failed", "device": device, "mode": "real", "error": tap_res.stderr.strip()}
+                elif field:
+                    xml_text = self._dump_ui_xml(device)
+                    node = _find_ui_node(xml_text, field, prefer_editable=True)
+                    if not node:
+                        return {
+                            "status": "failed",
+                            "device": device,
+                            "mode": "real",
+                            "field": field,
+                            "error": f"Input field '{field}' not found on connected device UI",
+                        }
+                    cx, cy = node["center"]
+                    focused_coords = [cx, cy]
+                    tap_res = _run_adb("-s", device, "shell", "input", "tap", str(cx), str(cy), timeout=10)
+                    if tap_res.returncode != 0:
+                        return {"status": "failed", "device": device, "mode": "real", "error": tap_res.stderr.strip()}
+                else:
+                    return {
+                        "status": "failed",
+                        "device": device,
+                        "mode": "real",
+                        "error": "type_text requires field/selector or x/y coordinates to focus target field",
+                    }
+
+                escaped = _escape_adb_text(str(text))
+                res = _run_adb("-s", device, "shell", "input", "text", escaped, timeout=10)
+                if res.returncode != 0:
+                    return {"status": "failed", "device": device, "mode": "real", "error": res.stderr.strip()}
+                field_key = field or "unknown"
+                self._real_fields[field_key] = str(text)
+                return {
+                    "status": "completed",
+                    "device": device,
+                    "mode": "real",
+                    "field": field_key,
+                    "text": str(text),
+                    "focused_coords": focused_coords,
                     "form_fields": dict(self._real_fields),
                 }
+
             if action == "swipe":
                 x1 = str(payload.get("x1", 500))
                 y1 = str(payload.get("y1", 1500))
                 x2 = str(payload.get("x2", 500))
                 y2 = str(payload.get("y2", 500))
-                _run_adb("-s", device, "shell", "input", "swipe", x1, y1, x2, y2)
+                res = _run_adb("-s", device, "shell", "input", "swipe", x1, y1, x2, y2, timeout=10)
+                if res.returncode != 0:
+                    return {"status": "failed", "device": device, "mode": "real", "error": res.stderr.strip()}
                 return {"status": "completed", "device": device, "mode": "real"}
+
             if action == "back":
-                _run_adb("-s", device, "shell", "input", "keyevent", "4")
+                res = _run_adb("-s", device, "shell", "input", "keyevent", "4", timeout=10)
+                if res.returncode != 0:
+                    return {"status": "failed", "device": device, "mode": "real", "error": res.stderr.strip()}
                 return {"status": "completed", "device": device, "mode": "real"}
+
             if action == "home":
-                _run_adb("-s", device, "shell", "input", "keyevent", "3")
+                res = _run_adb("-s", device, "shell", "input", "keyevent", "3", timeout=10)
+                if res.returncode != 0:
+                    return {"status": "failed", "device": device, "mode": "real", "error": res.stderr.strip()}
                 return {"status": "completed", "device": device, "mode": "real"}
+
             if action == "find_element":
-                # Use uiautomator dump for element finding
-                _run_adb("-s", device, "shell", "uiautomator", "dump", "/sdcard/ui_dump.xml")
-                result = _run_adb("-s", device, "shell", "cat", "/sdcard/ui_dump.xml")
+                xml_text = self._dump_ui_xml(device)
                 selector = payload.get("selector", "")
-                found = selector.lower() in result.stdout.lower() if result.stdout else False
-                return {"status": "completed", "found": found, "device": device, "mode": "real"}
+                node = _find_ui_node(xml_text, selector)
+                found = bool(node) or (bool(selector) and selector.lower() in xml_text.lower())
+                return {
+                    "status": "completed",
+                    "found": found,
+                    "node": node,
+                    "device": device,
+                    "mode": "real",
+                }
+
             if action == "verify_screen":
-                import time
-                path = os.path.join(screenshots_dir, f"android_verify_{int(time.time())}.png")
+                path = None
                 try:
-                    shot = _run_adb("-s", device, "exec-out", "screencap", "-p")
-                    raw = shot.stdout.encode("latin-1") if isinstance(shot.stdout, str) else shot.stdout
-                    if raw:
-                        with open(path, "wb") as f:
-                            f.write(raw)
+                    path = self._capture_screenshot(device, "android_verify", screenshots_dir)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("ADB screenshot for verification failed: %s", exc)
-                    path = None
-                dump_text = ""
-                try:
-                    _run_adb("-s", device, "shell", "uiautomator", "dump", "/sdcard/ui_dump.xml")
-                    dumped = _run_adb("-s", device, "shell", "cat", "/sdcard/ui_dump.xml")
-                    dump_text = dumped.stdout or ""
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("ADB uiautomator dump failed: %s", exc)
-                tokens = ("success", "submitted", "registered", "thank you", "verification")
+                dump_text = self._dump_ui_xml(device)
+                tokens = ("success", "submitted", "registered", "thank you", "confirmation")
                 haystack = dump_text.lower()
                 verified = bool(haystack) and any(tok in haystack for tok in tokens)
                 return {
-                    "status": "completed",
+                    "status": "completed" if verified else "failed",
                     "verified": verified,
                     "device": device,
                     "mode": "real",
@@ -254,7 +499,11 @@ class AndroidAutomation:
                     "evidence": dump_text[:500] if dump_text else None,
                     "error": None if verified else "no success evidence found on device UI",
                 }
+
             return {"status": "failed", "error": f"unsupported action: {action}", "mode": "real"}
+        except subprocess.TimeoutExpired as exc:
+            logger.error("Real device action '%s' timed out: %s", action, exc)
+            return {"status": "failed", "error": f"ADB command timed out during '{action}'", "mode": "real"}
         except Exception as exc:  # noqa: BLE001
             logger.error("Real device action '%s' failed: %s", action, exc)
             return {"status": "failed", "error": str(exc), "mode": "real"}
@@ -269,7 +518,7 @@ class AndroidAutomation:
             out = sim.type_text(payload.get("field", "unknown"), payload.get("text", ""))
         elif action == "swipe":
             out = sim.swipe(payload.get("x1", 500), payload.get("y1", 1500),
-                           payload.get("x2", 500), payload.get("y2", 500))
+                            payload.get("x2", 500), payload.get("y2", 500))
         elif action == "back":
             out = sim.back()
         elif action == "home":

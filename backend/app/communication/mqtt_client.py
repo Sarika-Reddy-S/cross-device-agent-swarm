@@ -68,10 +68,27 @@ class MQTTBus:
         self._client.on_message = self._on_message
         self._client.on_disconnect = self._on_disconnect
 
+    async def _broker_tcp_reachable(self, timeout: float = 1.0) -> bool:
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(settings.mqtt_host, settings.mqtt_port),
+                timeout=timeout,
+            )
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:  # noqa: BLE001
+                pass
+            return True
+        except Exception:  # noqa: BLE001
+            return False
+
     async def connect(self):
         self._stopping = False
         self._loop = asyncio.get_running_loop()
         try:
+            if not await self._broker_tcp_reachable(timeout=1.0):
+                raise ConnectionError(f"MQTT broker unreachable at {settings.mqtt_host}:{settings.mqtt_port}")
             self._client.connect(settings.mqtt_host, settings.mqtt_port, keepalive=30)
             self._client.loop_start()
             self._loop_started = True
@@ -112,6 +129,8 @@ class MQTTBus:
                 logger.info("MQTT retrying broker %s:%s as %s",
                             settings.mqtt_host, settings.mqtt_port, self.client_id)
                 try:
+                    if not await self._broker_tcp_reachable(timeout=1.0):
+                        raise ConnectionError("broker unreachable")
                     self._client.connect(settings.mqtt_host, settings.mqtt_port, keepalive=30)
                     self._client.loop_start()
                     self._loop_started = True
@@ -121,6 +140,10 @@ class MQTTBus:
                         await asyncio.sleep(0.1)
                     if self._connected:
                         self._fallback = False
+                        if self._fallback_bus is not None:
+                            for topic, handlers in list(self._handlers.items()):
+                                for h in list(handlers):
+                                    self._fallback_bus.unsubscribe(topic, h)
                         logger.info("MQTT reconnected to broker as %s; leaving in-process fallback",
                                     self.client_id)
                         return
@@ -129,6 +152,7 @@ class MQTTBus:
                     logger.info("MQTT broker retry failed for %s: %s", self.client_id, exc)
                     self._stop_network_loop()
         except asyncio.CancelledError:
+            self._stop_network_loop()
             raise
 
     async def disconnect(self):
@@ -136,6 +160,11 @@ class MQTTBus:
                     self.client_id, self._fallback, self._connected)
         self._stopping = True
         self._connected = False
+        if self._fallback_bus is not None:
+            for topic, handlers in list(self._handlers.items()):
+                for h in list(handlers):
+                    self._fallback_bus.unsubscribe(topic, h)
+        self._handlers.clear()
         task = self._reconnect_task
         self._reconnect_task = None
         if task is not None and not task.done():
@@ -207,23 +236,31 @@ class MQTTBus:
                        self.client_id, reason)
 
     def _schedule_handler(self, handler: Handler, topic: str, payload: dict):
-        assert self._loop is not None
+        if self._stopping or self._loop is None or self._loop.is_closed():
+            return
 
         def _start(h=handler, t=topic, p=payload):
+            if self._stopping or self._loop is None or self._loop.is_closed():
+                return
             task = asyncio.ensure_future(h(t, p), loop=self._loop)
             self._inflight.add(task)
             task.add_done_callback(self._inflight.discard)
 
-        self._loop.call_soon_threadsafe(_start)
+        try:
+            self._loop.call_soon_threadsafe(_start)
+        except RuntimeError:
+            pass
 
     def _on_message(self, client, userdata, msg):
+        if self._stopping:
+            return
         try:
             payload = json.loads(msg.payload.decode("utf-8"))
         except Exception:  # noqa: BLE001
             payload = {"raw": msg.payload.decode("utf-8", errors="replace")}
-        for topic_pattern, handlers in self._handlers.items():
+        for topic_pattern, handlers in list(self._handlers.items()):
             if mqtt.topic_matches_sub(topic_pattern, msg.topic):
-                for h in handlers:
+                for h in list(handlers):
                     self._schedule_handler(h, msg.topic, payload)
 
     async def subscribe(self, topic: str, handler: Handler):
@@ -313,9 +350,9 @@ class InProcessBus:
 
     async def publish(self, topic: str, payload: dict):
         pending = []
-        for pattern, handlers in self._handlers.items():
+        for pattern, handlers in list(self._handlers.items()):
             if mqtt.topic_matches_sub(pattern, topic):
-                for h in handlers:
+                for h in list(handlers):
                     pending.append(h(topic, payload))
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)

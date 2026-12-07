@@ -15,7 +15,11 @@ async def main():
     agent = LaptopAgent(bus, agent_id="laptop-01")
     await agent.start()
     print("Laptop agent running standalone. Ctrl+C to stop.")
-    await asyncio.Event().wait()
+    try:
+        await asyncio.Event().wait()
+    finally:
+        await agent.stop()
+        await bus.disconnect()
 
 
 if __name__ == "__main__":

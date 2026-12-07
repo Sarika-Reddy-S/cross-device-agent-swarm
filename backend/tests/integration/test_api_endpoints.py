@@ -1,51 +1,31 @@
 """API endpoint integration tests using FastAPI TestClient (no live server required)."""
+import time
 import pytest
 from fastapi.testclient import TestClient
 
-from app.database import init_db
 from app.communication.mqtt_client import InProcessBus
 
 
-@pytest.fixture(autouse=True)
-def _reset_bus():
-    InProcessBus._instance = None
-    yield
-    InProcessBus._instance = None
-
-
-@pytest.fixture
+@pytest.fixture(scope="module")
 def client():
-    init_db()
-    from app.main import app, app_state
-    from app.communication.mqtt_client import MQTTBus
-    from app.agents.master_agent import MasterAgent
-    from app.agents.camera_agent import CameraAgent
-    from app.agents.laptop_agent import LaptopAgent
-    from app.agents.mobile_agent import MobileAgent
+    InProcessBus._instance = None
+    from app.main import app
 
-    import asyncio
-
-    async def _boot():
-        bus = MQTTBus(client_id="test-api")
-        await bus.connect()
-        master = MasterAgent(bus)
-        camera = CameraAgent(bus, agent_id="camera-api")
-        laptop = LaptopAgent(bus, agent_id="laptop-api")
-        mobile = MobileAgent(bus, agent_id="mobile-api")
-        await master.start()
-        await camera.start()
-        await laptop.start()
-        await mobile.start()
-        app_state["bus"] = bus
-        app_state["master_agent"] = master
-        app_state["mqtt_connected"] = bus.is_connected()
-        app_state["mqtt_mode"] = "fallback-inprocess"
-        app_state["ai_provider"] = "mock"
-        app_state["vision_provider"] = "mock"
-
-    asyncio.get_event_loop().run_until_complete(_boot())
     with TestClient(app, raise_server_exceptions=True) as c:
         yield c
+    InProcessBus._instance = None
+
+
+def _wait_for_terminal(client: TestClient, task_id: str, timeout: float = 10.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        r = client.get(f"/tasks/{task_id}")
+        assert r.status_code == 200
+        body = r.json()
+        if body["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
+            return body
+        time.sleep(0.05)
+    raise AssertionError(f"Task {task_id} did not finish within {timeout}s")
 
 
 # ── GET /health ──────────────────────────────────────────────────────────────
@@ -65,6 +45,7 @@ def test_system_status_shape(client):
     assert "mqtt" in body
     assert "demo_mode" in body
     assert "ai_provider" in body
+    assert "last_ocr" in body["metrics"]
 
 
 # ── GET /agents ──────────────────────────────────────────────────────────────
@@ -72,7 +53,10 @@ def test_system_status_shape(client):
 def test_agents_returns_list(client):
     r = client.get("/agents")
     assert r.status_code == 200
-    assert isinstance(r.json(), list)
+    agents = r.json()
+    assert isinstance(agents, list)
+    types = {a["type"] for a in agents}
+    assert {"camera", "laptop", "mobile"}.issubset(types)
 
 
 # ── GET /tasks (empty) ───────────────────────────────────────────────────────
@@ -85,17 +69,26 @@ def test_get_tasks_returns_list(client):
 
 # ── POST /tasks ──────────────────────────────────────────────────────────────
 
-def test_create_task_document_only(client):
+def test_create_task_returns_id_immediately_and_completes(client):
     r = client.post("/tasks", json={"request": "Capture the student document."})
     assert r.status_code == 200
-    body = r.json()
-    assert body["status"] == "COMPLETED"
-    assert body["subtasks"][0]["agent"] == "camera"
+    created = r.json()
+    assert created["id"]
+    assert created["status"] in ("CREATED", "PLANNING", "RUNNING", "VERIFYING", "COMPLETED")
+
+    final = _wait_for_terminal(client, created["id"])
+    assert final["status"] == "COMPLETED"
+    assert final["subtasks"][0]["agent"] == "camera"
 
 
 def test_create_task_missing_field(client):
     r = client.post("/tasks", json={})
     assert r.status_code == 422  # pydantic validation error
+
+
+def test_create_task_empty_request(client):
+    r = client.post("/tasks", json={"request": "   "})
+    assert r.status_code == 422
 
 
 def test_create_task_malformed_json(client):
@@ -108,9 +101,9 @@ def test_create_task_malformed_json(client):
 def test_get_task_by_id(client):
     create = client.post("/tasks", json={"request": "Capture the document."})
     task_id = create.json()["id"]
-    r = client.get(f"/tasks/{task_id}")
-    assert r.status_code == 200
-    assert r.json()["id"] == task_id
+    final = _wait_for_terminal(client, task_id)
+    assert final["id"] == task_id
+    assert final["status"] == "COMPLETED"
 
 
 def test_get_task_not_found(client):
@@ -123,12 +116,24 @@ def test_get_task_not_found(client):
 def test_get_task_events(client):
     create = client.post("/tasks", json={"request": "Capture the document."})
     task_id = create.json()["id"]
+    _wait_for_terminal(client, task_id)
     r = client.get(f"/tasks/{task_id}/events")
     assert r.status_code == 200
     events = r.json()
     assert isinstance(events, list)
     assert len(events) > 0
     assert "event_type" in events[0]
+
+
+# ── WS /ws/tasks/{id} ────────────────────────────────────────────────────────
+
+def test_ws_task_snapshot(client):
+    create = client.post("/tasks", json={"request": "Capture the document."})
+    task_id = create.json()["id"]
+    with client.websocket_connect(f"/ws/tasks/{task_id}") as ws:
+        msg = ws.receive_json()
+        assert msg["type"] == "snapshot"
+        assert msg["task"]["id"] == task_id
 
 
 # ── GET /logs ────────────────────────────────────────────────────────────────
@@ -155,14 +160,42 @@ def test_root_endpoint(client):
     assert "demo_mode" in body
 
 
-# ── POST /tasks/{id}/cancel ───────────────────────────────────────────────────
+# ── POST /tasks/{id}/cancel & /retry ─────────────────────────────────────────
 
-def test_cancel_task(client):
+def test_cancel_task_stops_execution(client):
+    from unittest.mock import patch
+    from app.main import app_state
+
+    camera = next(a for a in app_state["agents"] if a.agent_type == "camera")
+
+    async def slow_camera(_action, _payload):
+        import asyncio
+        await asyncio.sleep(5.0)
+        return {"fields": {"name": "X", "roll_number": "1", "college": "Y", "branch": "Z"}, "confidence": 0.9}
+
+    with patch.object(camera, "execute_action", side_effect=slow_camera):
+        create = client.post("/tasks", json={"request": "Capture the document."})
+        task_id = create.json()["id"]
+        time.sleep(0.1)
+        r = client.post(f"/tasks/{task_id}/cancel")
+        assert r.status_code == 200
+        assert r.json()["status"] == "CANCELLED"
+        # Ensure it stays CANCELLED and does not later transition to COMPLETED
+        time.sleep(0.2)
+        check = client.get(f"/tasks/{task_id}").json()
+        assert check["status"] == "CANCELLED"
+
+
+def test_retry_task(client):
     create = client.post("/tasks", json={"request": "Capture the document."})
-    task_id = create.json()["id"]
-    # cancel (even if already completed — should still work)
-    r = client.post(f"/tasks/{task_id}/cancel")
+    first_id = create.json()["id"]
+    _wait_for_terminal(client, first_id)
+    r = client.post(f"/tasks/{first_id}/retry")
     assert r.status_code == 200
+    retried = r.json()
+    assert retried["id"] != first_id
+    final = _wait_for_terminal(client, retried["id"])
+    assert final["status"] == "COMPLETED"
 
 
 def test_cancel_nonexistent_task(client):

@@ -8,11 +8,36 @@ from __future__ import annotations
 
 import abc
 import json
+import re
 from typing import Any
 
 import httpx
 
 from ..config import settings
+
+
+def extract_json_object(raw: str) -> dict[str, Any]:
+    """Parse a JSON object from raw LLM output, tolerating markdown fences or prose."""
+    text = (raw or "").strip()
+    if not text:
+        raise ValueError("Empty LLM response")
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        m = re.search(r"\{.*\}", text, re.DOTALL)
+        if not m:
+            raise
+        parsed = json.loads(m.group(0))
+    if not isinstance(parsed, dict):
+        raise ValueError("Expected JSON object from LLM")
+    return parsed
 
 
 class LLMProvider(abc.ABC):
@@ -25,6 +50,10 @@ class LLMProvider(abc.ABC):
     @abc.abstractmethod
     async def is_available(self) -> bool:
         ...
+
+    async def complete_json(self, prompt: str, system: str = "") -> dict[str, Any]:
+        raw = await self.complete(prompt, system=system)
+        return extract_json_object(raw)
 
 
 class OllamaProvider(LLMProvider):

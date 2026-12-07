@@ -1,13 +1,27 @@
-"""CRUD helpers for tasks/subtasks."""
+"""CRUD helpers and state transition guards for tasks/subtasks."""
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 
 from ..database import SessionLocal
 from ..models.task import Task, Subtask
+from ..models.execution import Execution
+
+logger = logging.getLogger("services.task")
 
 REQUIRED_STUDENT_FIELDS = ("name", "roll_number", "college", "branch")
+TERMINAL_TASK_STATUSES = {"COMPLETED", "FAILED", "CANCELLED"}
+VALID_TASK_TRANSITIONS: dict[str, set[str]] = {
+    "CREATED": {"PLANNING", "RUNNING", "FAILED", "CANCELLED"},
+    "PLANNING": {"RUNNING", "FAILED", "CANCELLED"},
+    "RUNNING": {"VERIFYING", "FAILED", "CANCELLED"},
+    "VERIFYING": {"COMPLETED", "FAILED", "CANCELLED"},
+    "COMPLETED": set(),
+    "FAILED": set(),
+    "CANCELLED": set(),
+}
 
 
 def _loads(raw):
@@ -34,14 +48,19 @@ def create_task(user_request: str) -> Task:
 def create_subtasks(task_id: str, plan: dict):
     db = SessionLocal()
     try:
+        task = db.get(Task, task_id)
+        if not task or task.status in TERMINAL_TASK_STATUSES:
+            return
         for t in plan["tasks"]:
+            initial_input = json.dumps(t["payload"]) if isinstance(t.get("payload"), dict) and t.get("payload") else None
             db.add(Subtask(
                 id=t["id"], task_id=task_id, agent=t["agent"], action=t["action"],
                 depends_on=json.dumps(t.get("depends_on", [])), status="PENDING",
+                input=initial_input,
             ))
-        task = db.get(Task, task_id)
         task.objective = plan.get("objective")
-        task.status = "PLANNING"
+        if "PLANNING" in VALID_TASK_TRANSITIONS.get(task.status, set()):
+            task.status = "PLANNING"
         task.updated_at = datetime.utcnow()
         db.commit()
     finally:
@@ -123,21 +142,27 @@ def list_tasks() -> list[dict]:
         db.close()
 
 
-def update_task_status(task_id: str, status: str, result: dict | None = None, error: str | None = None):
+def update_task_status(task_id: str, status: str, result: dict | None = None, error: str | None = None) -> bool:
     db = SessionLocal()
     try:
         t = db.get(Task, task_id)
         if not t:
-            return
+            return False
+        if t.status in TERMINAL_TASK_STATUSES:
+            return False
+        if status != t.status and status not in VALID_TASK_TRANSITIONS.get(t.status, set()):
+            logger.warning("Ignoring invalid task transition %s -> %s for task %s", t.status, status, task_id)
+            return False
         t.status = status
         t.updated_at = datetime.utcnow()
         if result is not None:
             t.result = json.dumps(result)
         if error is not None:
             t.error = error
-        if status in ("COMPLETED", "FAILED", "CANCELLED"):
+        if status in TERMINAL_TASK_STATUSES:
             t.completed_at = datetime.utcnow()
         db.commit()
+        return True
     finally:
         db.close()
 
@@ -152,9 +177,57 @@ def update_subtask(subtask_id: str, **fields):
             if k in ("output", "input") and v is not None and not isinstance(v, str):
                 v = json.dumps(v)
             setattr(s, k, v)
-        if fields.get("status") == "COMPLETED":
+        if fields.get("status") in ("COMPLETED", "FAILED", "CANCELLED"):
             s.completed_at = datetime.utcnow()
         db.commit()
+    finally:
+        db.close()
+
+
+def cancel_pending_subtasks(task_id: str, error: str = "cancelled by user"):
+    db = SessionLocal()
+    try:
+        now = datetime.utcnow()
+        subtasks = db.query(Subtask).filter(Subtask.task_id == task_id).all()
+        for s in subtasks:
+            if s.status in ("PENDING", "RUNNING", "RETRYING"):
+                s.status = "CANCELLED"
+                if not s.error:
+                    s.error = error
+                s.completed_at = now
+        execs = db.query(Execution).filter(Execution.task_id == task_id, Execution.status == "running").all()
+        for ex in execs:
+            ex.status = "cancelled"
+            ex.completed_at = now
+            ex.duration_ms = (now - ex.started_at).total_seconds() * 1000
+        db.commit()
+    finally:
+        db.close()
+
+
+def fail_orphaned_tasks(reason: str = "interrupted by server shutdown") -> int:
+    db = SessionLocal()
+    try:
+        now = datetime.utcnow()
+        active = db.query(Task).filter(Task.status.notin_(list(TERMINAL_TASK_STATUSES))).all()
+        count = 0
+        for t in active:
+            t.status = "FAILED"
+            t.error = reason
+            t.updated_at = now
+            t.completed_at = now
+            count += 1
+            for s in db.query(Subtask).filter(Subtask.task_id == t.id).all():
+                if s.status in ("PENDING", "RUNNING", "RETRYING"):
+                    s.status = "FAILED"
+                    s.error = reason
+                    s.completed_at = now
+            for ex in db.query(Execution).filter(Execution.task_id == t.id, Execution.status == "running").all():
+                ex.status = "failed"
+                ex.completed_at = now
+                ex.duration_ms = (now - ex.started_at).total_seconds() * 1000
+        db.commit()
+        return count
     finally:
         db.close()
 

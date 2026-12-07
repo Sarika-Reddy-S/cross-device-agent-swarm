@@ -38,16 +38,14 @@ def _task_snapshot(task_id: str) -> dict:
 
 
 @router.post("/tasks")
-async def create_task(body: CreateTaskRequest, background_tasks: BackgroundTasks):
+async def create_task(body: CreateTaskRequest):
     from ..main import app_state
     master = app_state.get("master_agent")
     if master is None:
         raise HTTPException(503, "master agent not started")
-    # Await execution inline so the response contains the final task status
-    # (COMPLETED or FAILED). Callers can also poll GET /tasks/{id} while the
-    # task runs by starting a separate coroutine (see /tasks/{id}/retry for the
-    # background-style variant).
-    return await master.run_task(body.request)
+    if not body.request.strip():
+        raise HTTPException(422, "request must not be empty")
+    return master.begin_task(body.request)
 
 
 @router.get("/tasks")
@@ -81,15 +79,23 @@ async def get_task_events(task_id: str):
 
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(task_id: str):
+    from ..main import app_state
+    master = app_state.get("master_agent")
+    if master is not None:
+        cancelled = await master.cancel_task(task_id)
+        if not cancelled:
+            raise HTTPException(404, "task not found")
+        return cancelled
     t = task_service.get_task(task_id)
     if not t:
         raise HTTPException(404, "task not found")
     task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
+    task_service.cancel_pending_subtasks(task_id, error="cancelled by user")
     return task_service.get_task(task_id)
 
 
 @router.post("/tasks/{task_id}/retry")
-async def retry_task(task_id: str, background_tasks: BackgroundTasks):
+async def retry_task(task_id: str):
     from ..main import app_state
     t = task_service.get_task(task_id)
     if not t:
@@ -97,9 +103,7 @@ async def retry_task(task_id: str, background_tasks: BackgroundTasks):
     master = app_state.get("master_agent")
     if master is None:
         raise HTTPException(503, "master agent not started")
-    task = task_service.create_task(t["user_request"])
-    background_tasks.add_task(master._guarded_execute, task.id)
-    return task_service.get_task(task.id)
+    return master.begin_task(t["user_request"])
 
 
 @router.websocket("/ws/tasks/{task_id}")
