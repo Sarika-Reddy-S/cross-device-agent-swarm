@@ -1,14 +1,18 @@
 """Camera Agent: capture/upload -> preprocess -> OCR -> vision -> structured JSON.
 
-Uses a real webcam via OpenCV when one is present; otherwise uses a bundled
-sample document image so the pipeline (OCR -> parsing -> vision commentary)
-still runs for real on real (synthetic) image bytes.
+DEMO MODE (DEMO_MODE=true) may simulate a generic document capture. That
+result is labelled DEMO/SIMULATED and is never reported as a webcam capture.
+
+A connected, physical, or real webcam request, and every capture when
+DEMO_MODE=false, must read actual webcam hardware. Sample-image fallback
+is refused in those cases.
 
 Camera availability uses a process-level cache so the physical device is
 not probed on every action. Capture itself opens the device once.
 """
 from __future__ import annotations
 
+import logging
 import os
 
 import cv2
@@ -17,11 +21,52 @@ import numpy as np
 from .base_agent import BaseAgent
 from ..vision.ocr import run_ocr
 from ..vision.document_parser import parse_document
-from ..vision.vision_provider import get_vision_provider
+from ..vision.vision_provider import MockVisionProvider, get_vision_provider
 from ..automation.camera import cached_camera_index, demo_sample_image_path
 from ..config import settings
 
+logger = logging.getLogger("agent.camera")
+
 REQUIRED_FIELDS = ("name", "roll_number", "college", "branch")
+SIMULATED_CAPTURE_IDENTITY = "DEMO/SIMULATED"
+REAL_WEBCAM_IDENTITY = "REAL_WEBCAM"
+
+
+def _apply_capture_identity(result: dict, *, source: str, ocr_mode: str) -> dict:
+    """Label the capture itself. OCR mode must not turn a sample into a webcam."""
+    if source == "sample":
+        result["source"] = "sample"
+        result["mode"] = "simulated"
+        result["execution_mode"] = SIMULATED_CAPTURE_IDENTITY
+        result["capture_identity"] = SIMULATED_CAPTURE_IDENTITY
+        result.pop("camera_index", None)
+        result.pop("camera_info", None)
+    elif source == "webcam":
+        result["source"] = "webcam"
+        if ocr_mode == "DEMO":
+            result["mode"] = "demo"
+            result["execution_mode"] = "DEMO"
+        else:
+            result["mode"] = "real"
+            result["execution_mode"] = "REAL"
+        result["capture_identity"] = REAL_WEBCAM_IDENTITY
+    else:
+        simulated_ocr = ocr_mode == "DEMO"
+        result["source"] = source
+        result["mode"] = "demo" if simulated_ocr else "real"
+        result["execution_mode"] = "DEMO" if simulated_ocr else "REAL"
+        result["capture_identity"] = "UPLOADED" if source == "uploaded" else str(source).upper()
+
+    simulated = result.get("capture_identity") == SIMULATED_CAPTURE_IDENTITY
+    claims_webcam = (
+        result.get("source") == "webcam"
+        or result.get("mode") == "real"
+        or str(result.get("execution_mode") or "").upper() == "REAL"
+        or result.get("capture_identity") == REAL_WEBCAM_IDENTITY
+    )
+    if simulated and claims_webcam:
+        raise RuntimeError("simulated capture misrepresented as a real webcam capture")
+    return result
 
 
 def _capture_frame(index: int) -> bytes:
@@ -94,20 +139,25 @@ class CameraAgent(BaseAgent):
                     camera_error = str(exc)
                     if require_real:
                         raise RuntimeError(
-                            f"No connected webcam available ({camera_error}); refusing demo sample fallback"
+                            f"webcam access failed ({camera_error}); refusing demo sample fallback"
                         ) from exc
                     image_bytes = _load_sample_image()
                     source = "sample"
             else:
                 if require_real:
                     raise RuntimeError(
-                        "No connected webcam detected; refusing demo sample fallback"
+                        "webcam access failed; no webcam detected; refusing demo sample fallback"
                     )
                 image_bytes = _load_sample_image()
                 source = "sample"
 
         processed = preprocess(image_bytes)
-        allow_demo_ocr = (source == "sample") and bool(settings.demo_mode) and not bool(payload.get("require_real_ocr"))
+        allow_demo_ocr = (
+            source == "sample"
+            and bool(settings.demo_mode)
+            and not require_real
+            and not bool(payload.get("require_real_ocr"))
+        )
         ocr_result = run_ocr(processed, allow_demo=allow_demo_ocr)
         structured = parse_document(ocr_result["text"], ocr_result["confidence"])
         ocr_mode = ocr_result.get("ocr_mode") or (
@@ -117,22 +167,33 @@ class CameraAgent(BaseAgent):
         )
 
         vision = await get_vision_provider()
-        vision_result = await vision.describe_image(processed, "Describe this student document image briefly.")
+        vision_error = None
+        try:
+            vision_result = await vision.describe_image(processed, "Describe this student document image briefly.")
+        except Exception as exc:  # noqa: BLE001
+            vision_error = str(exc)
+            logger.warning("Vision provider '%s' failed (%s); falling back to mock vision", vision.name, exc)
+            vision_result = await MockVisionProvider().describe_image(
+                processed, "Describe this student document image briefly."
+            )
 
         fields = structured.get("fields") or {}
         missing = [k for k in REQUIRED_FIELDS if not fields.get(k)]
         result = {
-            "source": source,
-            "mode": "real" if source in ("webcam", "uploaded") else "demo",
             "ocr_engine": ocr_result["engine"],
             "ocr_mode": ocr_mode,
             "vision_provider": vision_result["provider"],
             "text": ocr_result.get("text", ""),
             **structured,
         }
-        if camera_index is not None:
+        if vision_error:
+            result["vision_error"] = vision_error
+        if source == "webcam" and camera_index is not None:
             result["camera_index"] = camera_index
             result["camera_info"] = {"index": camera_index, "device": f"Camera {camera_index}"}
+        _apply_capture_identity(result, source=source, ocr_mode=ocr_mode)
+        if result["source"] == "sample":
+            result["dependency_error"] = "webcam access failed"
         if ocr_result.get("error"):
             result["ocr_error"] = ocr_result["error"]
         if camera_error:

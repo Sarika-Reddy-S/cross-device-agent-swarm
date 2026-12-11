@@ -7,28 +7,31 @@ from ..automation.camera import cached_camera_index
 router = APIRouter()
 
 
+def _enrich_agent(a: dict) -> dict:
+    """Enrich an agent record with live device mode and info."""
+    if a["type"] == "camera":
+        idx = cached_camera_index()
+        a["device_mode"] = "real" if idx is not None else "demo"
+        a["device_info"] = {"device": f"Camera {idx}"} if idx is not None else {"device": "Demo Camera"}
+    elif a["type"] == "laptop":
+        try:
+            from playwright.sync_api import sync_playwright  # noqa: F401
+            a["device_mode"] = "real"
+            a["device_info"] = {"browser": "Chromium"}
+        except Exception:
+            a["device_mode"] = "demo"
+            a["device_info"] = {"browser": "Unavailable"}
+    elif a["type"] == "mobile":
+        devices = list_devices(use_cache=True)
+        a["device_mode"] = "real" if devices else "simulator"
+        a["device_info"] = get_device_info(devices[0]) if devices else {"device": "Mobile Simulator"}
+    return a
+
+
 @router.get("/agents")
 async def get_agents():
     agents = agent_service.list_agents()
-    # Enrich agent entries with device mode info
-    for a in agents:
-        if a["type"] == "camera":
-            idx = cached_camera_index()
-            a["device_mode"] = "real" if idx is not None else "demo"
-            a["device_info"] = {"device": f"Camera {idx}"} if idx is not None else {"device": "Demo Camera"}
-        elif a["type"] == "laptop":
-            try:
-                from playwright.sync_api import sync_playwright  # noqa: F401
-                a["device_mode"] = "real"
-                a["device_info"] = {"browser": "Chromium"}
-            except Exception:
-                a["device_mode"] = "demo"
-                a["device_info"] = {"browser": "Unavailable"}
-        elif a["type"] == "mobile":
-            devices = list_devices(use_cache=True)
-            a["device_mode"] = "real" if devices else "simulator"
-            a["device_info"] = get_device_info(devices[0]) if devices else {"device": "Mobile Simulator"}
-    return agents
+    return [_enrich_agent(a) for a in agents]
 
 
 @router.get("/agents/{agent_id}")
@@ -36,7 +39,7 @@ async def get_agent(agent_id: str):
     agent = agent_service.get_agent(agent_id)
     if not agent:
         raise HTTPException(404, "agent not found")
-    return agent
+    return _enrich_agent(agent)
 
 
 @router.get("/mobile/devices")

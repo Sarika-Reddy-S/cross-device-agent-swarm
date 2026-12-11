@@ -209,7 +209,9 @@ export function TaskDetail({
             </>
           )}
           {laptop && (
-            <span className="rounded border border-white/10 px-2 py-1">Laptop: {modeLabel(laptop?.output?.status)}</span>
+            <span className="rounded border border-white/10 px-2 py-1">
+              Laptop: {modeLabel(laptop?.output?.mode ?? laptop?.output?.status)}
+            </span>
           )}
           {mobile && (
             <span className="rounded border border-white/10 px-2 py-1">Mobile: {modeLabel(modes.mobile ?? fill?.output?.mode ?? mobile?.output?.mode)}</span>

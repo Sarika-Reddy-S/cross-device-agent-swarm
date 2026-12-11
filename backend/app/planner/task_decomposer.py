@@ -84,6 +84,66 @@ def _extract_inline_student_fields(user_request: str) -> dict[str, str]:
     return fields
 
 
+_REAL_CAMERA_PHRASES = (
+    "connected webcam",
+    "connected camera",
+    "my webcam",
+    "real webcam",
+    "real camera",
+    "physical webcam",
+    "physical camera",
+    "webcam",
+    "camera",
+)
+_REAL_MOBILE_PHRASES = (
+    "connected android",
+    "connected mobile",
+    "connected phone",
+    "connected device",
+    "real android",
+    "real device",
+    "physical android",
+    "physical phone",
+)
+
+
+def _request_requires_real_camera(text: str) -> bool:
+    """True when the user named a webcam. Plain 'capture the document' stays demo-capable."""
+    return _has_any(text.lower(), _REAL_CAMERA_PHRASES)
+
+
+def _request_requires_real_mobile(text: str) -> bool:
+    """True when the user asked for a physical Android device, not any Android form."""
+    return _has_any(text.lower(), _REAL_MOBILE_PHRASES)
+
+
+def _force_hardware_requirements(plan: dict[str, Any], user_request: str) -> dict[str, Any]:
+    """Stamp require_real onto device steps the wording cannot satisfy with a stand-in.
+
+    Applied to both the rule planner and validated LLM plans so a model cannot
+    drop the flag.
+    """
+    camera_real = _request_requires_real_camera(user_request)
+    mobile_real = _request_requires_real_mobile(user_request)
+    if not camera_real and not mobile_real:
+        return plan
+    for task in plan.get("tasks") or []:
+        agent = task.get("agent")
+        # A physical phone must not be filled from a sample image.
+        if agent == "camera" and (camera_real or mobile_real):
+            needs_real = True
+        elif agent == "mobile" and mobile_real:
+            needs_real = True
+        else:
+            needs_real = False
+        if not needs_real:
+            continue
+        payload = dict(task.get("payload") or {})
+        payload["require_real"] = True
+        task["payload"] = payload
+    return plan
+
+
 def decompose(user_request: str) -> dict[str, Any]:
     text = user_request.lower()
 
@@ -156,14 +216,8 @@ def decompose(user_request: str) -> dict[str, Any]:
     )
     wants_mobile_screenshot = wants_mobile and _has_any(text, ("screenshot",))
 
-    require_real_camera = _has_any(
-        text,
-        ("connected webcam", "connected camera", "my webcam", "real webcam", "real camera", "physical webcam", "physical camera"),
-    )
-    require_real_mobile = _has_any(
-        text,
-        ("connected android", "connected mobile", "connected phone", "connected device", "real android", "real device", "physical android", "physical phone"),
-    )
+    require_real_camera = _request_requires_real_camera(text)
+    require_real_mobile = _request_requires_real_mobile(text)
 
     inline_fields = _extract_inline_student_fields(user_request)
     has_complete_inline_fields = all(inline_fields.get(k) for k in REQUIRED_STUDENT_FIELDS)
@@ -305,7 +359,8 @@ def decompose(user_request: str) -> dict[str, Any]:
             "Request does not map to any supported agent capability (camera, laptop, or mobile)."
         )
 
-    return {"objective": user_request.strip(), "tasks": tasks}
+    plan = {"objective": user_request.strip(), "tasks": tasks}
+    return _force_hardware_requirements(plan, user_request)
 
 
 def _build_llm_prompt(
@@ -331,8 +386,9 @@ def _build_llm_prompt(
         "laptop:find_file (with payload {\"query\": \"...\", \"scope\": \"desktop\"}) and never camera.\n"
         "3. Only include camera when document/image capture from webcam/OCR is requested or strictly necessary "
         "to obtain missing fields.\n"
-        "4. If the user explicitly asks for connected/real webcam or connected/real Android device, set "
-        "\"require_real\": true in that subtask's payload.\n"
+        "4. If the user names a webcam/camera, or a connected/real/physical Android device, set "
+        "\"require_real\": true on every subtask for that device. Do not leave those steps able to "
+        "use a sample image or the mobile simulator.\n"
         "5. You MUST ONLY use agents and actions from this allowlist:\n"
         f"{json.dumps(allowed_spec, indent=2)}\n"
         f"{availability_note}"
@@ -381,7 +437,7 @@ def parse_llm_plan(raw_text: str, user_request: str) -> dict[str, Any]:
         "objective": str(parsed.get("objective") or user_request.strip()),
         "tasks": sanitized_tasks,
     }
-    return validate_plan(plan)
+    return _force_hardware_requirements(validate_plan(plan), user_request)
 
 
 async def decompose_with_llm(

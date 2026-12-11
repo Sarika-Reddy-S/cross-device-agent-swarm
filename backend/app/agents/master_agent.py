@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 
 from ..communication.mqtt_client import MQTTBus
 from ..communication import topics
@@ -45,6 +46,8 @@ class MasterAgent:
         self._task_runners: dict[str, asyncio.Task] = {}
         self._cancelled_tasks: set[str] = set()
         self._agent_statuses: dict[str, dict[str, str]] = {}
+        self._agent_last_seen: dict[str, dict[str, float]] = {}
+        self._agent_capabilities: dict[str, dict[str, list[str]]] = {}
         self._running = False
 
     def _idle_status(self) -> str:
@@ -123,14 +126,46 @@ class MasterAgent:
         status = payload.get("status")
         if agent_type and agent_id and status:
             self._agent_statuses.setdefault(agent_type, {})[agent_id] = status
+            self._agent_last_seen.setdefault(agent_type, {})[agent_id] = time.monotonic()
+            caps = payload.get("capabilities")
+            if isinstance(caps, list):
+                self._agent_capabilities.setdefault(agent_type, {})[agent_id] = list(caps)
         agent_service.upsert_status(payload)
+
+    def _effective_instances(self, agent_type: str) -> dict[str, str]:
+        """Return instance -> status for agent_type, expiring stale heartbeats."""
+        raw = self._agent_statuses.get(agent_type, {})
+        seen_map = self._agent_last_seen.get(agent_type, {})
+        now = time.monotonic()
+        timeout = agent_service.OFFLINE_TIMEOUT_SECONDS
+        out: dict[str, str] = {}
+        for aid, st in raw.items():
+            last = seen_map.get(aid)
+            if last is not None and (now - last) > timeout and st not in agent_service.OFFLINE_STATUSES:
+                out[aid] = STATUS_OFFLINE
+            else:
+                out[aid] = st
+        return out
+
+    def _select_agent_instance(self, agent_type: str) -> str | None:
+        """Select a single healthy agent_id for selective dispatch."""
+        instances = self._effective_instances(agent_type)
+        if not instances:
+            return None
+        for aid, st in instances.items():
+            if st in ("READY", "online"):
+                return aid
+        for aid, st in instances.items():
+            if st in ("BUSY", "busy"):
+                return aid
+        return None
 
     def _current_agent_statuses(self) -> dict[str, str]:
         """Summarize live status per agent_type (separate from intent selection)."""
         summary: dict[str, str] = {}
         healthy = {"READY", "BUSY", "online", "CONNECTING"}
-        for agent_type, instances in self._agent_statuses.items():
-            vals = list(instances.values())
+        for agent_type in list(self._agent_statuses.keys()):
+            vals = list(self._effective_instances(agent_type).values())
             if any(v in healthy for v in vals):
                 summary[agent_type] = next(v for v in vals if v in healthy)
             elif vals:
@@ -152,7 +187,7 @@ class MasterAgent:
 
         if self._agent_statuses:
             for agent_type in required_types:
-                instances = self._agent_statuses.get(agent_type, {})
+                instances = self._effective_instances(agent_type)
                 if any(st in healthy for st in instances.values()):
                     continue
                 if instances:
@@ -173,7 +208,7 @@ class MasterAgent:
 
     async def _on_result(self, _topic: str, payload: dict):
         subtask_id = payload.get("subtask_id")
-        if not subtask_id:
+        if not subtask_id or subtask_id not in self._pending:
             return
         self._last_result[subtask_id] = payload
         ev = self._pending.get(subtask_id)
@@ -375,8 +410,17 @@ class MasterAgent:
                 ev = asyncio.Event()
                 self._pending[subtask_id] = ev
 
-                msg = TaskMessage(task_id=task_id, subtask_id=subtask_id, source_agent="master",
-                                  target_agent=agent, action=action, payload=payload, retry_count=attempt)
+                target_agent_id = self._select_agent_instance(agent)
+                msg = TaskMessage(
+                    task_id=task_id,
+                    subtask_id=subtask_id,
+                    source_agent="master",
+                    target_agent=agent,
+                    target_agent_id=target_agent_id,
+                    action=action,
+                    payload=payload,
+                    retry_count=attempt,
+                )
                 await self.bus.publish(topics.TASK_TOPICS[agent], msg.model_dump())
 
                 try:
@@ -418,6 +462,11 @@ class MasterAgent:
                         return True
                     await event_bus.emit(task_id, agent, "verification_failed",
                                          f"{agent}:{action} failed verification ({reason})", level="WARN")
+                    if not result_msg.get("error"):
+                        result_msg["error"] = reason
+                    nested = result_msg.get("result")
+                    if isinstance(nested, dict) and not nested.get("error"):
+                        nested["error"] = reason
                     status = "failed"  # fall through to retry logic
 
                 execution_service.finish_execution(exec_id, "failed")
@@ -427,6 +476,13 @@ class MasterAgent:
                     for marker in (
                         "refusing demo",
                         "refusing simulator",
+                        "refusing to assume success",
+                        "webcam access failed",
+                        "adb is unavailable",
+                        "ocr dependency is unavailable",
+                        "no physical android device",
+                        "misrepresented as physical",
+                        "real hardware/execution required",
                         "no connected webcam",
                         "no connected android",
                         "no file matching",

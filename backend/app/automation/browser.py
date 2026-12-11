@@ -270,6 +270,8 @@ class BrowserAutomation:
         result["after_screenshot"] = after_path
         result.setdefault("screenshot", after_path)
         result["status"] = "completed"
+        result["mode"] = "real"
+        result["execution_mode"] = "REAL"
         return result
 
     async def execute(self, action: str, payload: dict) -> dict[str, Any]:
@@ -283,11 +285,15 @@ class BrowserAutomation:
             if require_real:
                 return {
                     "status": "failed",
+                    "mode": "unavailable",
+                    "execution_mode": "REAL",
                     "error": "Playwright browser binaries not installed; refusing simulated fallback",
                     "action": action,
                 }
             return {
                 "status": "simulated",
+                "mode": "simulated",
+                "execution_mode": "DEMO",
                 "reason": "Playwright browser binaries not installed in this environment",
                 "action": action,
                 "url": url or "https://example.com",
@@ -303,11 +309,15 @@ class BrowserAutomation:
                 if require_real:
                     return {
                         "status": "failed",
+                        "mode": "unavailable",
+                        "execution_mode": "REAL",
                         "error": "Chromium browser binary unavailable; refusing simulated fallback",
                         "action": action,
                     }
                 return {
                     "status": "simulated",
+                    "mode": "simulated",
+                    "execution_mode": "DEMO",
                     "reason": "Chromium browser binary unavailable in this environment; "
                               "code path is real Playwright automation and will use a real browser "
                               "after `playwright install chromium`.",

@@ -297,7 +297,7 @@ class AndroidAutomation:
             if self.real_device:
                 logger.info("Real Android device(s) detected: %s", self.devices)
             else:
-                logger.info("No Android devices detected, using Mobile Simulator")
+                logger.info("No Android devices detected")
 
     def _dump_ui_xml(self, device: str, timeout: int = 10) -> str:
         dump = _run_adb("-s", device, "shell", "uiautomator", "dump", "/sdcard/ui_dump.xml", timeout=timeout)
@@ -329,13 +329,21 @@ class AndroidAutomation:
         if self.real_device:
             return await self._execute_real(action, payload)
         require_real = bool(payload.get("require_real")) or (not settings.demo_mode)
+        if not _adb_available():
+            dependency_error = "ADB is unavailable"
+        else:
+            dependency_error = "No physical Android device is connected"
         if require_real:
             return {
                 "status": "failed",
                 "mode": "unavailable",
-                "error": "No connected Android device detected via ADB; refusing simulator fallback",
+                "execution_mode": "REAL",
+                "error": f"{dependency_error}; refusing simulator fallback",
             }
-        return self._execute_simulated(action, payload)
+        simulated = self._execute_simulated(action, payload)
+        simulated["execution_mode"] = "DEMO"
+        simulated["dependency_error"] = dependency_error
+        return simulated
 
     async def _execute_real(self, action: str, payload: dict) -> dict[str, Any]:
         device = self.devices[0]

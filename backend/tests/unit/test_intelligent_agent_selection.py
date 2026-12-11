@@ -46,6 +46,20 @@ def test_desktop_document_file_search_does_not_trigger_camera():
     assert plan["tasks"][0]["action"] == "find_file"
 
 
+def test_webcam_ocr_selects_only_camera_and_requires_real_hardware():
+    plan = decompose("Run webcam OCR and extract the text.")
+    agents = [t["agent"] for t in plan["tasks"]]
+    assert agents == ["camera"]
+    assert plan["tasks"][0]["action"] == "capture_and_extract_document"
+    assert plan["tasks"][0]["payload"]["require_real"] is True
+
+
+def test_plain_document_capture_stays_demo_capable():
+    plan = decompose("Capture the document and extract the student information.")
+    assert [t["agent"] for t in plan["tasks"]] == ["camera"]
+    assert plan["tasks"][0]["payload"].get("require_real") is not True
+
+
 def test_scenario_2_document_capture_selects_only_camera():
     plan = decompose("Capture the document using my connected webcam and extract its contents.")
     agents = [t["agent"] for t in plan["tasks"]]
@@ -84,6 +98,7 @@ def test_scenario_3_read_student_info_without_source_requires_camera_and_mobile_
     agents = [t["agent"] for t in plan["tasks"]]
     assert "laptop" not in agents
     assert agents[0] == "camera"
+    assert plan["tasks"][0]["payload"]["require_real"] is True
     assert "mobile" in agents
     fill = next(t for t in plan["tasks"] if t["action"] == "fill_student_form")
     assert fill["payload"]["require_real"] is True
@@ -192,6 +207,42 @@ async def test_android_require_real_refuses_simulator_fallback():
     assert res["status"] == "failed"
     assert res["mode"] == "unavailable"
     assert "refusing simulator fallback" in res["error"]
+
+
+@pytest.mark.asyncio
+async def test_android_require_real_names_missing_adb():
+    with patch("app.automation.android.list_devices", return_value=[]), \
+         patch("app.automation.android._adb_available", return_value=False):
+        auto = AndroidAutomation()
+        res = await auto.execute("launch_app", {"require_real": True})
+    assert res["status"] == "failed"
+    assert res["mode"] == "unavailable"
+    assert "ADB is unavailable" in res["error"]
+    assert "refusing simulator fallback" in res["error"]
+
+
+def test_offline_unselected_agents_do_not_block_an_unrelated_task():
+    master = MasterAgent(bus=None)
+    master._running = True
+    master._agent_statuses = {
+        "camera": {"camera-1": "OFFLINE"},
+        "mobile": {"mobile-1": "OFFLINE"},
+        "laptop": {"laptop-1": "READY"},
+    }
+    plan = decompose("Find a particular resume in my desktop and return its exact file path.")
+    assert [t["agent"] for t in plan["tasks"]] == ["laptop"]
+    assert master._unavailable_required_agents(plan) == []
+
+
+def test_offline_required_agent_is_reported_even_when_others_are_ready():
+    master = MasterAgent(bus=None)
+    master._running = True
+    master._agent_statuses = {
+        "camera": {"camera-1": "OFFLINE"},
+        "laptop": {"laptop-1": "READY"},
+    }
+    plan = decompose("Capture the document using my connected webcam and extract its contents.")
+    assert master._unavailable_required_agents(plan) == [("camera", "OFFLINE")]
 
 
 def test_verification_rejects_empty_find_file_and_demo_when_real_required():

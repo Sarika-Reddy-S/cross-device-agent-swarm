@@ -17,9 +17,18 @@ def test_failed_status_is_not_verified():
 
 
 def test_confidence_threshold():
-    ok, _ = verify_result("camera", "capture_and_extract_document", {"confidence": 0.9})
+    base = {
+        "source": "webcam",
+        "mode": "real",
+        "ocr_mode": "REAL",
+        "text": "Student Name: Jane",
+    }
+    ok, _ = verify_result("camera", "capture_and_extract_document", {**base, "confidence": 0.9})
     assert ok is True
-    ok, _ = verify_result("camera", "capture_and_extract_document", {"confidence": 0.1})
+    ok, _ = verify_result("camera", "capture_and_extract_document", {**base, "confidence": 0.1})
+    assert ok is False
+    # Bare confidence without execution provenance must be rejected
+    ok, _ = verify_result("camera", "capture_and_extract_document", {"confidence": 0.9})
     assert ok is False
 
 

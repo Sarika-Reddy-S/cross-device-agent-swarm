@@ -111,28 +111,55 @@ class BaseAgent(abc.ABC):
         await self.bus.publish(topics.status_topic(self.agent_type), msg.model_dump())
 
     async def _on_task(self, _topic: str, payload: dict):
+        target_id = payload.get("target_agent_id")
+        if target_id and target_id != self.agent_id:
+            return
         task_id = payload.get("task_id")
         subtask_id = payload.get("subtask_id")
         action = payload.get("action")
         self.status = STATUS_BUSY
         self.current_task = task_id
         await self._publish_status()
+        msg: ResultMessage | None = None
+        work_task = asyncio.create_task(
+            self.execute_action(action, payload.get("payload", {})),
+            name=f"{self.agent_id}-{subtask_id or action}",
+        )
+        self._work_tasks.add(work_task)
         try:
-            result = await self.execute_action(action, payload.get("payload", {}))
-            msg = ResultMessage(task_id=task_id, subtask_id=subtask_id, agent=self.agent_type,
-                                 status="completed", result=result)
+            result = await work_task
+            msg = ResultMessage(
+                task_id=task_id,
+                subtask_id=subtask_id,
+                agent=self.agent_type,
+                agent_id=self.agent_id,
+                status="completed",
+                result=result,
+            )
             self.status = self._idle_status()
+        except asyncio.CancelledError:
+            raise
         except Exception as exc:  # noqa: BLE001
             logger.exception("agent %s failed action %s", self.agent_id, action)
-            msg = ResultMessage(task_id=task_id, subtask_id=subtask_id, agent=self.agent_type,
-                                 status="failed", error=str(exc))
+            msg = ResultMessage(
+                task_id=task_id,
+                subtask_id=subtask_id,
+                agent=self.agent_type,
+                agent_id=self.agent_id,
+                status="failed",
+                error=str(exc),
+            )
             self.status = STATUS_ERROR
         finally:
+            self._work_tasks.discard(work_task)
             self.current_task = None
-            await self._publish_status()
-            if self.status == STATUS_ERROR and self._running:
-                self.status = self._idle_status()
-        if self.bus is not None:
+            if self._running:
+                await self._publish_status()
+                if self.status == STATUS_ERROR:
+                    # Publish immediate recovery to READY so Master does not reject the next task
+                    self.status = self._idle_status()
+                    await self._publish_status()
+        if msg is not None and self.bus is not None:
             await self.bus.publish(topics.RESULT_TOPICS[self.agent_type], msg.model_dump())
 
     @abc.abstractmethod

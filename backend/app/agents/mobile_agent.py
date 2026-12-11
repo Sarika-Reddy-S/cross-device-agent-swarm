@@ -57,15 +57,24 @@ class MobileAgent(BaseAgent):
                 form_fields = dict(self.android._real_fields)
             elif not form_fields:
                 form_fields = dict(self.android.simulator.form_fields)
-            return {
+            simulated = not self.android.real_device
+            filled = {
                 "status": "completed",
                 "typed": last,
                 "submit": submit,
                 "fields_entered": entered,
                 "form_fields": form_fields,
-                "mode": "real" if self.android.real_device else "simulated",
+                "mode": "simulated" if simulated else "real",
+                "execution_mode": "DEMO" if simulated else "REAL",
                 "payload_fields": dict(fields),
             }
+            dependency_error = None
+            for step in (last, submit):
+                if isinstance(step, dict) and step.get("dependency_error"):
+                    dependency_error = step["dependency_error"]
+            if dependency_error:
+                filled["dependency_error"] = dependency_error
+            return filled
         if action == "verify_submission":
             result = await self.android.execute("verify_screen", dict(real_flag))
             if self.android.real_device and "form_fields" not in result:

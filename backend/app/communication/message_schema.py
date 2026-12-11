@@ -19,6 +19,7 @@ class TaskMessage(BaseModel):
     subtask_id: Optional[str] = None
     source_agent: str
     target_agent: str
+    target_agent_id: Optional[str] = None
     action: str
     timestamp: str = Field(default_factory=_now)
     payload: dict[str, Any] = Field(default_factory=dict)
@@ -31,6 +32,7 @@ class ResultMessage(BaseModel):
     task_id: str
     subtask_id: Optional[str] = None
     agent: str
+    agent_id: Optional[str] = None
     status: Literal["completed", "failed", "running"] = "completed"
     result: dict[str, Any] = Field(default_factory=dict)
     error: Optional[str] = None

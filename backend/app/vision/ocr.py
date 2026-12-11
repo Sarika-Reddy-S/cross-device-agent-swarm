@@ -67,11 +67,12 @@ def run_ocr(image_bytes: bytes, *, allow_demo: bool = True) -> dict[str, Any]:
             "ocr_mode": "ERROR",
             "text": "",
             "confidence": 0.0,
-            "error": "Tesseract OCR is not installed; refusing demo text fallback",
+            "error": "OCR dependency is unavailable: Tesseract OCR is not installed; refusing demo text fallback",
         }
     return {
         "engine": "mock",
         "ocr_mode": "DEMO",
         "text": DEMO_OCR_TEXT,
         "confidence": 0.94,
+        "error": "OCR dependency is unavailable",
     }
