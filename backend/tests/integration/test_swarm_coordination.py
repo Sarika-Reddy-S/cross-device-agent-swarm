@@ -4,7 +4,8 @@ from __future__ import annotations
 import time
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
-
+import asyncio
+import json
 import pytest
 from fastapi.testclient import TestClient
 
@@ -84,13 +85,16 @@ async def test_multi_instance_selective_dispatch_routes_to_one_ready_agent():
         await bus.disconnect()
 
 
+
 @pytest.mark.asyncio
 async def test_agent_publishes_ready_recovery_immediately_after_action_failure():
     """After an action fails, BaseAgent publishes ERROR and immediately recovers to READY."""
     init_db()
     bus = MQTTBus(client_id="test-recovery")
     await bus.connect()
+
     observed_statuses: list[str] = []
+    recovery_event = asyncio.Event()
 
     class _FailingAgent(BaseAgent):
         agent_type = "camera"
@@ -100,21 +104,45 @@ async def test_agent_publishes_ready_recovery_immediately_after_action_failure()
             raise RuntimeError("boom")
 
     async def on_status(_topic, payload):
-        if payload.get("agent_id") == "camera-recover":
-            observed_statuses.append(payload["status"])
+        if payload.get("agent_id") != "camera-recover":
+            return
+
+        observed_statuses.append(payload["status"])
+
+        if (
+            STATUS_ERROR in observed_statuses
+            and observed_statuses[-1] == STATUS_READY
+        ):
+            recovery_event.set()
 
     await bus.subscribe(topics.status_topic("camera"), on_status)
+
     agent = _FailingAgent(bus, agent_id="camera-recover")
     await agent.start()
+
     try:
+        # Ignore startup status messages.
         observed_statuses.clear()
+        recovery_event.clear()
+
         await agent._on_task(
             topics.CAMERA_TASKS,
-            {"task_id": "t-rec", "subtask_id": "s-rec", "action": "capture", "payload": {}},
+            {
+                "task_id": "t-rec",
+                "subtask_id": "s-rec",
+                "target_agent_id": "camera-recover",
+                "action": "capture",
+                "payload": {},
+            },
         )
+
+        # Mosquitto delivery is asynchronous; wait for ERROR followed by READY.
+        await asyncio.wait_for(recovery_event.wait(), timeout=5.0)
+
         assert STATUS_ERROR in observed_statuses
         assert observed_statuses[-1] == STATUS_READY
         assert agent.status == STATUS_READY
+
     finally:
         await agent.stop()
         await bus.disconnect()

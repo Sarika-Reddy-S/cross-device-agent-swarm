@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import datetime
+from pathlib import Path
 
 from ..database import SessionLocal
 from ..models.task import Task, Subtask
@@ -76,6 +77,8 @@ def _serialize_task(t: Task, subtasks: list[Subtask]) -> dict:
     camera_mode = None
     ocr_mode = None
     mobile_mode = None
+    screenshots: list[str] = []
+    screenshot_root = (Path(__file__).resolve().parents[2] / "screenshots").resolve()
     for s in subtasks:
         output = _loads(s.output)
         inp = _loads(s.input)
@@ -86,6 +89,13 @@ def _serialize_task(t: Task, subtasks: list[Subtask]) -> dict:
             "output": output,
             "error": s.error, "retry_count": s.retry_count,
         })
+        if isinstance(output, dict):
+            for key in ("image_path", "screenshot", "before_screenshot", "after_screenshot"):
+                raw_path = output.get(key)
+                if isinstance(raw_path, str) and raw_path:
+                    p = Path(raw_path)
+                    if p.is_file() and p.resolve().parent == screenshot_root and p.name not in screenshots:
+                        screenshots.append(p.name)
         if s.agent == "camera" and output:
             extracted = output.get("fields") or extracted
             camera_mode = output.get("mode") or camera_mode
@@ -110,6 +120,7 @@ def _serialize_task(t: Task, subtasks: list[Subtask]) -> dict:
         "mobile_payload": mobile_payload,
         "mobile_form_state": mobile_form,
         "verification_result": verification,
+        "screenshots": screenshots,
         "execution_modes": {
             "camera": camera_mode,
             "ocr": ocr_mode,

@@ -159,35 +159,57 @@ def _find_ui_node(
     return best[1] if best else None
 
 
-_DEVICES_CACHE: dict[str, Any] = {"ts": 0.0, "devices": []}
-_DEVICES_CACHE_TTL = 2.0
+_DEVICES_CACHE: dict[str, Any] = {
+    "ts": 0.0,
+    "devices": [],
+    "states": {"ready": [], "unauthorized": [], "offline": []},
+}
+_DEVICES_CACHE_TTL = 5.0
 
 
-def list_devices(*, use_cache: bool = False) -> list[str]:
+def list_device_states(*, use_cache: bool = False) -> dict[str, list[str]]:
     now = time.monotonic()
-    if use_cache and (now - _DEVICES_CACHE["ts"]) < _DEVICES_CACHE_TTL:
-        return list(_DEVICES_CACHE["devices"])
+    if use_cache and _DEVICES_CACHE["ts"] > 0 and (now - _DEVICES_CACHE["ts"]) < _DEVICES_CACHE_TTL:
+        cached = _DEVICES_CACHE["states"]
+        return {k: list(v) for k, v in cached.items()}
+    empty = {"ready": [], "unauthorized": [], "offline": []}
     if not _adb_available():
         _DEVICES_CACHE["ts"] = now
         _DEVICES_CACHE["devices"] = []
-        return []
+        _DEVICES_CACHE["states"] = empty
+        return empty
     try:
-        out = _run_adb("devices", timeout=3)
+        out = _run_adb("devices", timeout=2)
         rc = getattr(out, "returncode", 0)
-        if isinstance(rc, int) and rc != 0:
-            devices: list[str] = []
-        else:
+        states: dict[str, list[str]] = {"ready": [], "unauthorized": [], "offline": []}
+        if not (isinstance(rc, int) and rc != 0):
             lines = [l for l in out.stdout.splitlines()[1:] if l.strip()]
-            devices = []
             for line in lines:
                 parts = line.split()
-                if len(parts) >= 2 and parts[1] == "device":
-                    devices.append(parts[0])
+                if len(parts) >= 2:
+                    serial, state = parts[0], parts[1].lower()
+                    if state == "device":
+                        states["ready"].append(serial)
+                    elif state == "unauthorized":
+                        states["unauthorized"].append(serial)
+                    elif state == "offline":
+                        states["offline"].append(serial)
         _DEVICES_CACHE["ts"] = time.monotonic()
-        _DEVICES_CACHE["devices"] = list(devices)
-        return devices
+        _DEVICES_CACHE["devices"] = list(states["ready"])
+        _DEVICES_CACHE["states"] = {k: list(v) for k, v in states.items()}
+        return states
     except Exception:  # noqa: BLE001
-        return []
+        _DEVICES_CACHE["ts"] = time.monotonic()
+        _DEVICES_CACHE["devices"] = []
+        _DEVICES_CACHE["states"] = empty
+        return empty
+
+
+def list_devices(*, use_cache: bool = False) -> list[str]:
+    return list_device_states(use_cache=use_cache)["ready"]
+
+
+_ORIG_LIST_DEVICES = list_devices
 
 
 def get_device_info(device_id: str) -> dict[str, Any]:
@@ -277,27 +299,80 @@ def get_simulator() -> MobileSimulator:
 class AndroidAutomation:
     def __init__(self):
         self.devices: list[str] = []
+        self.selected_device: str | None = None
         self.real_device = False
+        self.device_error: str | None = None
         self.simulator = get_simulator()
         self._real_fields: dict[str, str] = {}
         self.refresh_devices()
 
-    def refresh_devices(self):
-        """Re-check for connected devices (dynamic — USB devices can appear/disappear)."""
+    def refresh_devices(self, requested_device_id: str | None = None):
+        """Re-check connected devices and enforce explicit multi-device selection."""
         from ..config import settings
 
-        previous = list(self.devices)
-        detected = list_devices(use_cache=True)
-        if settings.android_device_id and settings.android_device_id in detected:
-            self.devices = [settings.android_device_id]
+        previous = (self.selected_device, list(self.devices))
+        if list_devices is _ORIG_LIST_DEVICES:
+            states = list_device_states(use_cache=True)
+            detected = states["ready"]
         else:
-            self.devices = detected
-        self.real_device = bool(self.devices)
-        if self.devices != previous:
-            if self.real_device:
-                logger.info("Real Android device(s) detected: %s", self.devices)
+            detected = list_devices(use_cache=True)
+            states = {"ready": detected, "unauthorized": [], "offline": []}
+        target = (requested_device_id or settings.android_device_id or "").strip()
+
+        if detected:
+            if target:
+                if target in detected:
+                    self.devices = [target]
+                    self.selected_device = target
+                    self.real_device = True
+                    self.device_error = None
+                else:
+                    self.devices = []
+                    self.selected_device = None
+                    self.real_device = False
+                    self.device_error = (
+                        f"Configured Android device '{target}' is not connected "
+                        f"(connected: {', '.join(detected)})"
+                    )
+            elif len(detected) == 1:
+                self.devices = [detected[0]]
+                self.selected_device = detected[0]
+                self.real_device = True
+                self.device_error = None
             else:
-                logger.info("No Android devices detected")
+                self.devices = list(detected)
+                self.selected_device = None
+                self.real_device = False
+                self.device_error = (
+                    f"Multiple Android devices connected ({', '.join(detected)}); "
+                    "specify ANDROID_DEVICE_ID or payload.device_id"
+                )
+        else:
+            self.devices = []
+            self.selected_device = None
+            self.real_device = False
+            if not _adb_available():
+                self.device_error = "ADB is unavailable"
+            else:
+                if states.get("unauthorized"):
+                    self.device_error = (
+                        f"Android device unauthorized ({', '.join(states['unauthorized'])}); "
+                        "accept USB debugging prompt on device"
+                    )
+                elif states.get("offline"):
+                    self.device_error = (
+                        f"Android device offline ({', '.join(states['offline'])})"
+                    )
+                elif target:
+                    self.device_error = f"Configured Android device '{target}' is not connected"
+                else:
+                    self.device_error = "No physical Android device is connected"
+
+        if (self.selected_device, self.devices) != previous:
+            if self.real_device and self.selected_device:
+                logger.info("Selected real Android device: %s", self.selected_device)
+            elif self.device_error:
+                logger.info("Android device selection status: %s", self.device_error)
 
     def _dump_ui_xml(self, device: str, timeout: int = 10) -> str:
         dump = _run_adb("-s", device, "shell", "uiautomator", "dump", "/sdcard/ui_dump.xml", timeout=timeout)
@@ -325,14 +400,25 @@ class AndroidAutomation:
     async def execute(self, action: str, payload: dict) -> dict[str, Any]:
         from ..config import settings
 
-        self.refresh_devices()
-        if self.real_device:
-            return await self._execute_real(action, payload)
+        payload = payload or {}
+        requested_id = payload.get("device_id")
+        self.refresh_devices(requested_device_id=requested_id if isinstance(requested_id, str) else None)
+        if self.real_device and self.selected_device:
+            return await self._execute_real(action, payload, device=self.selected_device)
+
+        dependency_error = self.device_error or "No physical Android device is connected"
+        hard_device_error = any(
+            marker in dependency_error.lower()
+            for marker in ("multiple android devices", "configured android device", "unauthorized", "offline")
+        )
         require_real = bool(payload.get("require_real")) or (not settings.demo_mode)
-        if not _adb_available():
-            dependency_error = "ADB is unavailable"
-        else:
-            dependency_error = "No physical Android device is connected"
+        if hard_device_error:
+            return {
+                "status": "failed",
+                "mode": "unavailable",
+                "execution_mode": "REAL",
+                "error": dependency_error,
+            }
         if require_real:
             return {
                 "status": "failed",
@@ -345,8 +431,8 @@ class AndroidAutomation:
         simulated["dependency_error"] = dependency_error
         return simulated
 
-    async def _execute_real(self, action: str, payload: dict) -> dict[str, Any]:
-        device = self.devices[0]
+    async def _execute_real(self, action: str, payload: dict, device: str | None = None) -> dict[str, Any]:
+        device = device or self.selected_device or self.devices[0]
         screenshots_dir = os.path.join(os.path.dirname(__file__), "..", "..", "screenshots")
         os.makedirs(screenshots_dir, exist_ok=True)
         try:

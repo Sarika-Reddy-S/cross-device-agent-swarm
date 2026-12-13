@@ -1,4 +1,4 @@
-fastapi==0.115.0
+﻿fastapi==0.115.0
 uvicorn[standard]==0.30.6
 pydantic==2.9.2
 pydantic-settings==2.5.2
@@ -13,5 +13,5 @@ httpx==0.27.2
 websockets==13.1
 pytest==8.3.3
 pytest-asyncio==0.24.0
-playwright==1.47.0
+playwright==1.66.0
 pyee==12.0.0

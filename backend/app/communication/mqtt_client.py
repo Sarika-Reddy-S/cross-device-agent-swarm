@@ -45,8 +45,17 @@ class MQTTBus:
     broker is unreachable, so the whole system still runs (per Rule 3: always
     provide a working path even without external infra)."""
 
-    def __init__(self, client_id: str):
+    def __init__(
+        self,
+        client_id: str,
+        host: str | None = None,
+        port: int | None = None,
+        strict: bool | None = None,
+    ):
         self.client_id = client_id
+        self._host = host
+        self._port = port
+        self._strict = strict
         self._handlers: dict[str, list[Handler]] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         self._connected = False
@@ -68,10 +77,22 @@ class MQTTBus:
         self._client.on_message = self._on_message
         self._client.on_disconnect = self._on_disconnect
 
+    def _mqtt_host(self) -> str:
+        return self._host if self._host is not None else settings.mqtt_host
+
+    def _mqtt_port(self) -> int:
+        return self._port if self._port is not None else settings.mqtt_port
+
+    def _is_strict(self) -> bool:
+        if self._strict is not None:
+            return bool(self._strict)
+        # Identity check avoids treating MagicMock settings attributes in tests as True.
+        return getattr(settings, "mqtt_strict", False) is True
+
     async def _broker_tcp_reachable(self, timeout: float = 1.0) -> bool:
         try:
             _reader, writer = await asyncio.wait_for(
-                asyncio.open_connection(settings.mqtt_host, settings.mqtt_port),
+                asyncio.open_connection(self._mqtt_host(), self._mqtt_port()),
                 timeout=timeout,
             )
             writer.close()
@@ -86,10 +107,12 @@ class MQTTBus:
     async def connect(self):
         self._stopping = False
         self._loop = asyncio.get_running_loop()
+        host = self._mqtt_host()
+        port = self._mqtt_port()
         try:
             if not await self._broker_tcp_reachable(timeout=1.0):
-                raise ConnectionError(f"MQTT broker unreachable at {settings.mqtt_host}:{settings.mqtt_port}")
-            self._client.connect(settings.mqtt_host, settings.mqtt_port, keepalive=30)
+                raise ConnectionError(f"MQTT broker unreachable at {host}:{port}")
+            self._client.connect(host, port, keepalive=30)
             self._client.loop_start()
             self._loop_started = True
             for _ in range(20):
@@ -98,13 +121,24 @@ class MQTTBus:
                 await asyncio.sleep(0.1)
             if not self._connected:
                 raise ConnectionError("MQTT broker did not acknowledge connection in time")
-            logger.info("MQTT connected to %s:%s as %s", settings.mqtt_host, settings.mqtt_port, self.client_id)
+            self._fallback = False
+            logger.info("MQTT connected to %s:%s as %s", host, port, self.client_id)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("MQTT broker unavailable (%s); using in-process fallback bus", exc)
             self._stop_network_loop()
+            self._connected = False
+            if self._is_strict():
+                self._fallback = False
+                self._fallback_bus = None
+                logger.error(
+                    "Strict MQTT connection failed for %s at %s:%s: %s",
+                    self.client_id, host, port, exc,
+                )
+                raise ConnectionError(
+                    f"Strict MQTT mode: failed to connect to broker at {host}:{port}: {exc}"
+                ) from exc
+            logger.warning("MQTT broker unavailable (%s); using in-process fallback bus", exc)
             self._fallback = True
             self._fallback_bus = InProcessBus.shared()
-            self._connected = False
             import os
             if os.environ.get("MQTT_RETRY_BROKER", "1").lower() not in ("0", "false", "no"):
                 self._start_broker_retry()
@@ -126,12 +160,13 @@ class MQTTBus:
                 await asyncio.sleep(15)
                 if self._stopping or not self._fallback:
                     return
-                logger.info("MQTT retrying broker %s:%s as %s",
-                            settings.mqtt_host, settings.mqtt_port, self.client_id)
+                host = self._mqtt_host()
+                port = self._mqtt_port()
+                logger.info("MQTT retrying broker %s:%s as %s", host, port, self.client_id)
                 try:
                     if not await self._broker_tcp_reachable(timeout=1.0):
                         raise ConnectionError("broker unreachable")
-                    self._client.connect(settings.mqtt_host, settings.mqtt_port, keepalive=30)
+                    self._client.connect(host, port, keepalive=30)
                     self._client.loop_start()
                     self._loop_started = True
                     for _ in range(20):
@@ -164,6 +199,8 @@ class MQTTBus:
             for topic, handlers in list(self._handlers.items()):
                 for h in list(handlers):
                     self._fallback_bus.unsubscribe(topic, h)
+            if not self._fallback_bus._handlers:
+                await self._fallback_bus.drain()
         self._handlers.clear()
         task = self._reconnect_task
         self._reconnect_task = None
@@ -179,11 +216,12 @@ class MQTTBus:
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
         self._inflight.clear()
-        self._stop_network_loop()
         try:
-            self._client.disconnect()
+            if self._connected or self._loop_started:
+                self._client.disconnect()
         except Exception:  # noqa: BLE001
             pass
+        self._stop_network_loop()
 
     def _stop_network_loop(self):
         if self._loop_started:
@@ -213,7 +251,7 @@ class MQTTBus:
         self._broker_subs.clear()
         for topic in list(self._handlers.keys()):
             try:
-                client.subscribe(topic)
+                client.subscribe(topic, qos=1)
                 self._broker_subs.add(topic)
                 logger.info("MQTT restored subscription %s for %s", topic, self.client_id)
             except Exception as exc:  # noqa: BLE001
@@ -274,7 +312,7 @@ class MQTTBus:
             self._fallback_bus.subscribe(topic, handler)
         elif self._connected:
             if topic not in self._broker_subs:
-                self._client.subscribe(topic)
+                self._client.subscribe(topic, qos=1)
                 self._broker_subs.add(topic)
                 logger.info("MQTT subscribed %s as %s", topic, self.client_id)
 
@@ -329,6 +367,7 @@ class InProcessBus:
 
     def __init__(self):
         self._handlers: dict[str, list[Handler]] = {}
+        self._inflight: set[asyncio.Task] = set()
 
     @classmethod
     def shared(cls) -> "InProcessBus":
@@ -348,11 +387,34 @@ class InProcessBus:
         if not handlers:
             self._handlers.pop(topic, None)
 
+    async def _invoke(self, handler: Handler, topic: str, payload: dict):
+        try:
+            await handler(topic, payload)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            logger.exception("InProcessBus handler error on topic %s", topic)
+
     async def publish(self, topic: str, payload: dict):
-        pending = []
+        # Snapshot payload so in-process subscribers cannot mutate caller dicts,
+        # and run handlers in independent tasks just like real MQTT delivery.
+        data = json.loads(json.dumps(payload))
+        scheduled = False
         for pattern, handlers in list(self._handlers.items()):
             if mqtt.topic_matches_sub(pattern, topic):
                 for h in list(handlers):
-                    pending.append(h(topic, payload))
+                    task = asyncio.create_task(self._invoke(h, topic, dict(data)))
+                    self._inflight.add(task)
+                    task.add_done_callback(self._inflight.discard)
+                    scheduled = True
+        if scheduled:
+            await asyncio.sleep(0)
+
+    async def drain(self):
+        pending = list(self._inflight)
+        for task in pending:
+            if not task.done():
+                task.cancel()
         if pending:
             await asyncio.gather(*pending, return_exceptions=True)
+        self._inflight.clear()

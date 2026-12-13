@@ -51,6 +51,7 @@ async def test_camera_unavailable_uses_sample_fallback():
             mock_settings.demo_mode = True
             msg = TaskMessage(task_id="t-cam", subtask_id="s-cam",
                               source_agent="master", target_agent="camera",
+                              target_agent_id="camera-fail",
                               action="capture_and_extract_document", payload={})
             await bus.publish(topics.TASK_TOPICS["camera"], msg.model_dump())
             await asyncio.wait_for(done.wait(), timeout=15)
@@ -195,6 +196,7 @@ async def test_mobile_agent_uses_simulator_when_no_adb():
         await bus.subscribe(topics.RESULT_TOPICS["mobile"], on_result)
         msg = TaskMessage(task_id="t-mob", subtask_id="s-mob",
                           source_agent="master", target_agent="mobile",
+                          target_agent_id="mobile-sim-test",
                           action="open_student_form", payload={})
         await bus.publish(topics.TASK_TOPICS["mobile"], msg.model_dump())
         await asyncio.wait_for(done.wait(), timeout=10)
@@ -217,6 +219,7 @@ async def test_master_marks_task_failed_when_agent_never_responds():
     from app.agents.master_agent import MasterAgent
 
     master = MasterAgent(bus)
+    master._agent_statuses = {"camera": {"camera-silent": "READY"}}
     try:
         with patch("app.agents.master_agent.settings") as ms:
             ms.max_task_retries = 0   # no retries

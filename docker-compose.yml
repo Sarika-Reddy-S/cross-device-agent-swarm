@@ -2,6 +2,7 @@ services:
   mqtt:
     image: eclipse-mosquitto:2
     ports:
+      # Exposes Mosquitto on 0.0.0.0:1883 so host and LAN workers can connect.
       - "1883:1883"
     volumes:
       - ./mqtt/mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
@@ -13,6 +14,8 @@ services:
     env_file:
       - .env
     environment:
+      # Backend inside Docker connects to the `mqtt` Compose service by service name.
+      # For distributed workers, set DEPLOYMENT_MODE=master_only and MQTT_STRICT=true in .env.
       - MQTT_HOST=mqtt
       - DATABASE_URL=sqlite:////app/data/agent_swarm.db
       - OLLAMA_BASE_URL=http://host.docker.internal:11434
@@ -22,7 +25,8 @@ services:
     depends_on:
       - mqtt
     # Camera/ADB access requires host devices; run the backend on the host
-    # (not in Docker) if you need a real webcam or `adb` reaching a USB phone.
+    # (or run standalone workers on the host/remote machines) if you need a real
+    # webcam or `adb` reaching a USB phone.
     # devices:
     #   - "/dev/video0:/dev/video0"
 

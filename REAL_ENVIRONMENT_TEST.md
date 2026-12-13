@@ -2,24 +2,24 @@
 
 ## Summary
 
-The Cross-Device Autonomous Agent Swarm project was stabilized in Phase 1 and validated against the real host environment:
+The Cross-Device Autonomous Agent Swarm was audited, repaired, and validated against both the sandboxed automated test suite and the real Windows host environment:
 
-- **Backend Automated Tests:** 89/89 PASS (`pytest tests/ -v`, 0 pending asyncio task warnings)
-- **Frontend Build & Checks:** `tsc -b --noEmit` PASS, `oxlint` PASS (0 warnings, 0 errors), `vite build` PASS
-- **Backend Live Server Check:** Uvicorn startup, `/health`, `/system/status`, `/agents`, CORS, WebSocket streaming, immediate `POST /tasks` ID return, and shutdown verified
-- **MQTT Broker:** PASS (Mosquitto Windows service `RUNNING` on `localhost:1883`, verified reachable by `validate_real_hardware.py` outside sandbox)
-- **Main E2E Workflows:** PASS (`Document -> OCR -> Master -> Mobile Form -> Verification` and `Document -> OCR -> Master -> Laptop Browser search_web`)
+- **Configuration:** `.env` updated to `DEMO_MODE=false` and `OLLAMA_MODEL=qwen2.5-coder:1.5b`.
+- **Ollama LLM Integration:** Live `qwen2.5-coder:1.5b` at `http://localhost:11434` verified end-to-end with FastAPI `MasterAgent`, generating validated plans over live Mosquitto and reporting `planner_provider="ollama"`.
+- **MQTT Broker:** Mosquitto live on `localhost:1883` verified outside sandbox, plus multi-process Mosquitto integration tests verified inside pytest.
+- **Webcam & Browser:** Real webcam (`index=0`, `480x640`) and Playwright Chromium (`https://example.com`) verified outside sandbox via `scripts/validate_real_hardware.py` and live FastAPI `TestClient`.
+- **Honest Failure Handling:** Without `tesseract.exe` installed on the Windows host, real webcam OCR fails explicitly (`tesseract-missing`) rather than fabricating student data. Without a physical Android device attached via USB, multi-device/unauthorized/missing-device rules are verified via mocked ADB unit tests while `MobileSimulator` runs in `DEMO_MODE=true` tests.
 
 ---
 
 ## Component Inspection & Validation Matrix
 
-| Component | Environment Detected | Real / Demo Status | Test Performed | Result | Limitation |
+| Component | Environment Detected | Real / Fallback Status | Verification Performed | Result | Limitation |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Camera** | OpenCV 4.10.0 installed; webcam detected at `index=0` (`480x640`) outside sandbox | **REAL + VERIFIED** (host) / **DEMO MODE** (sandboxed tests) | Ran `scripts/validate_real_hardware.py` on host and `CameraAgent` fallback tests in sandbox | **PASSED**: Real frame captured (`real_camera_validation_*.png`) outside sandbox; sample fallback verified inside sandbox | Physical webcam inaccessible inside sandboxed test runs; falls back to `demo/sample_documents/student_document.png`. |
-| **OCR** | `pytesseract` installed; `tesseract.exe` absent in `PATH` | **DEMO MODE** | Checked `where.exe tesseract` and ran `run_ocr` pipeline | **PASSED (Mock Fallback)**: Mock extractor returns structured student schema cleanly | Native Tesseract binary not installed on host Windows OS. |
-| **Laptop Browser** | Playwright 1.47.0 + Chromium 129.0.6668.29 installed | **REAL + VERIFIED** | Executed `validate_real_hardware.py` against `https://example.com` outside sandbox + E2E `search_web` against local HTTP server | **PASSED**: Navigated, filled/submitted search form, captured before/after screenshots, extracted DOM text | External internet access is restricted in sandboxed runs; `test_document_to_website_workflow` uses a real local HTTP server. |
-| **Android (ADB)** | `adb.exe` 1.0.41 found at `C:\Users\sarik\AppData\Local\Android\Sdk\platform-tools\adb.exe` | **DEMO MODE** (no device attached) | Ran `adb devices` via `validate_real_hardware.py` + unit-tested real ADB paths with mocked `_run_adb`/`_run_adb_bytes` | **PASSED (Simulator & Mocked-ADB Unit Tests)**: Real UIAutomator XML focus/tap/binary-PNG code paths verified via unit tests; simulator verified E2E | No physical Android phone connected via USB; real phone interaction cannot be hardware-tested here. |
-| **Ollama** | `ollama` binary not found in `PATH` | **DEMO MODE** | Checked `where.exe ollama` and tested `plan_task_async` with mock `LLMProvider` | **PASSED (Fallback & Mock-LLM Tests)**: Rule-based planner & mock vision active; LLM JSON parsing/allowlist/cycle validation tested | Local Ollama server not installed/running on host. |
-| **MQTT Broker** | Mosquitto Windows service (`mosquitto` state `RUNNING`) | **REAL + VERIFIED** | Verified Windows service status and TCP connectivity to `localhost:1883` outside sandbox; in-process bus inside sandbox | **PASSED**: Live broker reachable outside sandbox; `InProcessBus` fallback verified in sandboxed pytest | Sandbox blocks TCP `localhost:1883`, so sandboxed tests exercise `InProcessBus`. |
-| **Database** | SQLite 3 (WAL mode) | **REAL + VERIFIED** | Verified task/subtask/event/agent/execution CRUD, state machine guards, and orphan cleanup | **PASSED**: All transitions and persistence verified | None. |
+| **Ollama LLM** | `ollama` running on `http://localhost:11434` with `qwen2.5-coder:1.5b` | **REAL + VERIFIED** | Checked `/api/tags` model verification + ran live `MasterAgent` tasks over Mosquitto | **PASSED**: Generates valid JSON DAGs, assigns unique subtask IDs, falls back to `MockProvider` if unreachable | `llava` vision model not installed (`vision_provider` falls back to `mock` honestly) |
+| **Camera** | OpenCV 5.0.0; webcam at `index=0` (`480x640`) | **REAL + VERIFIED** (host) / **DEMO** (sandbox) | Ran `scripts/validate_real_hardware.py` + live `/tasks` webcam capture | **PASSED**: Captured real frame (`real_camera_validation_*.png`) outside sandbox; sample fallback in sandboxed tests | Physical webcam inaccessible inside sandboxed test runs |
+| **OCR** | `pytesseract` installed; `tesseract.exe` absent on host | **UNAVAILABLE ON HOST** | Checked `PATH` & Windows install dirs; tested `run_ocr` with mocked `pytesseract` | **PASSED (Unit + Honest Error)**: Refuses demo text fallback in `DEMO_MODE=false` | Install Tesseract OCR for Windows to run real OCR on captured images |
+| **Laptop Browser** | Playwright + Chromium installed | **REAL + VERIFIED** | `validate_real_hardware.py` + live `Open https://example.com in browser.` via Ollama/Mosquitto | **PASSED**: Navigated, captured before/after screenshots, served via `/screenshots/{filename}` | External sites outside `ALLOWED_DOMAINS` are blocked by design |
+| **Android (ADB)** | `adb.exe` 1.0.41 found; 0 devices attached | **UNAVAILABLE** (no phone attached) | `adb devices` via `validate_real_hardware.py` + mocked ADB multi-device/XML unit tests | **PASSED (Mocked ADB + Simulator)**: Ambiguous/missing/unauthorized device errors enforced | No physical Android phone connected over USB |
+| **MQTT Broker** | Mosquitto running on `localhost:1883` | **REAL + VERIFIED** | Live FastAPI + `validate_real_hardware.py` + `test_real_mosquitto_multiprocess.py` | **PASSED**: Cross-process Mosquitto pub/sub and `InProcessBus` fallback both verified | Sandbox isolates host `localhost:1883`, so sandboxed unit tests use `InProcessBus` or spawn a local test broker |
+| **Database** | SQLite 3 (WAL mode) | **REAL + VERIFIED** | Task/subtask/event/agent CRUD, unique subtask IDs, state guards | **PASSED** | None |

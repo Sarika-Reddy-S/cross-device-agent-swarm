@@ -10,14 +10,16 @@ per-subtask, not the whole task.
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import logging
 import time
+import uuid
 
 from ..communication.mqtt_client import MQTTBus
 from ..communication import topics
 from ..communication.message_schema import TaskMessage, StatusMessage
 from ..planner.task_planner import plan_task_async
-from ..planner.action_planner import PlanValidationError
+from ..planner.action_planner import PlanValidationError, is_action_supported
 from ..services import task_service, execution_service, agent_service
 from ..services.event_bus import event_bus
 from ..services.verification_service import verify_result
@@ -30,6 +32,18 @@ RETRY_BACKOFF = [1, 2, 4]  # seconds, matches MAX_TASK_RETRIES=3
 REQUIRED_STUDENT_FIELDS = ("name", "roll_number", "college", "branch")
 
 
+@dataclass
+class PendingExecution:
+    """Tracks the single active dispatch attempt for a subtask."""
+
+    task_id: str
+    subtask_id: str
+    agent_type: str
+    agent_id: str
+    dispatch_id: str
+    event: asyncio.Event
+
+
 class MasterAgent:
     agent_type = "master"
 
@@ -37,17 +51,26 @@ class MasterAgent:
         self.bus = bus
         self.agent_id = "master-01"
         self.status = STATUS_OFFLINE
-        # subtask_id -> asyncio.Event fired when a result arrives
-        self._pending: dict[str, asyncio.Event] = {}
+        # subtask_id -> PendingExecution for the currently active attempt
+        self._pending: dict[str, PendingExecution] = {}
         self._pending_by_task: dict[str, set[str]] = {}
+        # dispatch_id -> validated ResultMessage payload
         self._last_result: dict[str, dict] = {}
         self._exec_ids: dict[str, str] = {}
         self._bg_tasks: set[asyncio.Task] = set()
         self._task_runners: dict[str, asyncio.Task] = {}
         self._cancelled_tasks: set[str] = set()
-        self._agent_statuses: dict[str, dict[str, str]] = {}
-        self._agent_last_seen: dict[str, dict[str, float]] = {}
-        self._agent_capabilities: dict[str, dict[str, list[str]]] = {}
+        self._agent_statuses: dict[str, dict[str, str]] = {
+            agent_type: {} for agent_type in ("camera", "laptop", "mobile")
+        }
+        self._agent_last_seen: dict[str, dict[str, float]] = {
+            agent_type: {} for agent_type in ("camera", "laptop", "mobile")
+        }
+        self._agent_capabilities: dict[str, dict[str, list[str]]] = {
+            agent_type: {} for agent_type in ("camera", "laptop", "mobile")
+        }
+        self._reserved_instances: dict[str, set[str]] = {}
+        self._subtask_workers: dict[str, dict[str, str]] = {}
         self._running = False
 
     def _idle_status(self) -> str:
@@ -74,9 +97,9 @@ class MasterAgent:
         for tid in list(self._task_runners.keys()):
             self._cancelled_tasks.add(tid)
             for sid in list(self._pending_by_task.get(tid, ())):
-                ev = self._pending.get(sid)
-                if ev:
-                    ev.set()
+                pending_exec = self._pending.get(sid)
+                if pending_exec is not None:
+                    pending_exec.event.set()
         pending = list(self._bg_tasks)
         for t in pending:
             t.cancel()
@@ -84,6 +107,11 @@ class MasterAgent:
             await asyncio.gather(*pending, return_exceptions=True)
         self._bg_tasks.clear()
         self._task_runners.clear()
+        self._pending.clear()
+        self._pending_by_task.clear()
+        self._last_result.clear()
+        self._reserved_instances.clear()
+        self._subtask_workers.clear()
         task_service.fail_orphaned_tasks("interrupted by server shutdown")
         if self.bus is not None:
             for agent_type in ("camera", "laptop", "mobile"):
@@ -147,18 +175,44 @@ class MasterAgent:
                 out[aid] = st
         return out
 
-    def _select_agent_instance(self, agent_type: str) -> str | None:
-        """Select a single healthy agent_id for selective dispatch."""
+    def _select_agent_instance(
+        self,
+        agent_type: str,
+        action: str | None = None,
+        preferred_agent_id: str | None = None,
+    ) -> str | None:
+        """Select a single READY, unreserved agent_id for instance-specific dispatch.
+
+        Never selects BUSY, OFFLINE, ERROR, CONNECTING, or already-reserved workers
+        under the single-task-per-worker policy. Prefers ``preferred_agent_id``
+        when supplied (e.g. local filesystem follow-ups) and capability-matches
+        against ``self._agent_capabilities``.
+        """
         instances = self._effective_instances(agent_type)
         if not instances:
             return None
-        for aid, st in instances.items():
-            if st in ("READY", "online"):
-                return aid
-        for aid, st in instances.items():
-            if st in ("BUSY", "busy"):
-                return aid
-        return None
+        reserved = self._reserved_instances.get(agent_type, set())
+        caps_map = self._agent_capabilities.get(agent_type, {})
+
+        eligible_ids = [
+            aid for aid, st in instances.items()
+            if st in ("READY", "online") and aid not in reserved
+        ]
+        if not eligible_ids:
+            return None
+
+        if preferred_agent_id and preferred_agent_id in eligible_ids:
+            return preferred_agent_id
+
+        if action:
+            capable = [
+                aid for aid in eligible_ids
+                if action in (caps_map.get(aid) or [])
+            ]
+            if capable:
+                return capable[0]
+
+        return eligible_ids[0]
 
     def _current_agent_statuses(self) -> dict[str, str]:
         """Summarize live status per agent_type (separate from intent selection)."""
@@ -181,39 +235,84 @@ class MasterAgent:
         if not self._running:
             return []
 
-        healthy = {"READY", "BUSY", "online"}
+        eligible = {"READY", "online"}
         required_types = sorted({t["agent"] for t in plan["tasks"]})
         unavailable: list[tuple[str, str]] = []
 
-        if self._agent_statuses:
-            for agent_type in required_types:
-                instances = self._effective_instances(agent_type)
-                if any(st in healthy for st in instances.values()):
-                    continue
-                if instances:
-                    state = next(iter(instances.values()))
-                else:
-                    state = "OFFLINE"
-                unavailable.append((agent_type, state))
-            return unavailable
-
-        # Fallback when Master hasn't received any status heartbeat yet
-        db_agents = agent_service.list_agents()
-        if db_agents:
-            for agent_type in required_types:
-                matching = [a for a in db_agents if a["type"] == agent_type]
-                if matching and not any(a["status"] in healthy for a in matching):
-                    unavailable.append((agent_type, matching[0]["status"]))
+        for agent_type in required_types:
+            instances = self._effective_instances(agent_type)
+            reserved = self._reserved_instances.get(agent_type, set())
+            if any(st in eligible and aid not in reserved for aid, st in instances.items()):
+                continue
+            if any(st in ("BUSY", "busy") or aid in reserved for aid, st in instances.items()):
+                state = STATUS_BUSY
+            elif instances:
+                state = next(iter(instances.values()))
+            else:
+                state = STATUS_OFFLINE
+            unavailable.append((agent_type, state))
         return unavailable
 
     async def _on_result(self, _topic: str, payload: dict):
         subtask_id = payload.get("subtask_id")
-        if not subtask_id or subtask_id not in self._pending:
+        if not isinstance(subtask_id, str) or not subtask_id.strip():
+            logger.warning("Ignoring result with missing or invalid subtask_id=%r", subtask_id)
             return
-        self._last_result[subtask_id] = payload
-        ev = self._pending.get(subtask_id)
-        if ev:
-            ev.set()
+        pending = self._pending.get(subtask_id)
+        if pending is None:
+            return
+
+        task_id = payload.get("task_id")
+        if not isinstance(task_id, str) or not task_id.strip() or task_id != pending.task_id:
+            logger.warning(
+                "Ignoring result for subtask %s with mismatched task_id=%r (expected %r)",
+                subtask_id,
+                task_id,
+                pending.task_id,
+            )
+            return
+
+        actual_agent_id = payload.get("agent_id")
+        if not isinstance(actual_agent_id, str) or not actual_agent_id.strip():
+            logger.warning(
+                "Ignoring result for task %s/%s: missing or empty agent_id",
+                task_id,
+                subtask_id,
+            )
+            return
+        if actual_agent_id != pending.agent_id:
+            logger.warning(
+                "Ignoring result for task %s/%s from unexpected agent_id=%s (expected %s)",
+                task_id,
+                subtask_id,
+                actual_agent_id,
+                pending.agent_id,
+            )
+            return
+
+        dispatch_id = payload.get("dispatch_id")
+        if not isinstance(dispatch_id, str) or not dispatch_id.strip():
+            logger.warning(
+                "Ignoring result for task %s/%s from %s: missing or empty dispatch_id",
+                task_id,
+                subtask_id,
+                actual_agent_id,
+            )
+            return
+        if dispatch_id != pending.dispatch_id:
+            logger.warning(
+                "Ignoring obsolete/mismatched dispatch result for task %s/%s from %s: "
+                "dispatch_id=%s (expected %s)",
+                task_id,
+                subtask_id,
+                actual_agent_id,
+                dispatch_id,
+                pending.dispatch_id,
+            )
+            return
+
+        self._last_result[pending.dispatch_id] = payload
+        pending.event.set()
 
     def _is_cancelled(self, task_id: str) -> bool:
         if task_id in self._cancelled_tasks:
@@ -221,23 +320,98 @@ class MasterAgent:
         t = task_service.get_task(task_id)
         return bool(t and t.get("status") == "CANCELLED")
 
+
     async def cancel_task(self, task_id: str) -> dict | None:
+        """Cancel a task locally and request cancellation from active workers."""
         task = task_service.get_task(task_id)
+
         if not task:
             return None
+
         if task["status"] in ("COMPLETED", "FAILED", "CANCELLED"):
             return task
+
         self._cancelled_tasks.add(task_id)
-        task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
-        task_service.cancel_pending_subtasks(task_id, error="cancelled by user")
-        for sid in list(self._pending_by_task.get(task_id, ())):
-            ev = self._pending.get(sid)
-            if ev:
-                ev.set()
+
+        # Snapshot active dispatches before cancelling the runner.
+        active_dispatches = [
+            self._pending[sid]
+            for sid in list(self._pending_by_task.get(task_id, ()))
+            if sid in self._pending
+            and self._pending[sid].task_id == task_id
+        ]
+
+        # First notify the actual workers over MQTT.
+        for pending_exec in active_dispatches:
+            cancel_topic = topics.CANCEL_TOPICS.get(
+                pending_exec.agent_type
+            )
+
+            if not cancel_topic:
+                logger.warning(
+                    "No cancellation topic for agent type %s",
+                    pending_exec.agent_type,
+                )
+                continue
+
+            cancel_payload = {
+                "task_id": pending_exec.task_id,
+                "subtask_id": pending_exec.subtask_id,
+                "dispatch_id": pending_exec.dispatch_id,
+                "target_agent_id": pending_exec.agent_id,
+            }
+
+            try:
+                await self.bus.publish(
+                    cancel_topic,
+                    cancel_payload,
+                )
+
+                logger.info(
+                    "Published cancellation for task=%s subtask=%s "
+                    "agent=%s dispatch=%s",
+                    pending_exec.task_id,
+                    pending_exec.subtask_id,
+                    pending_exec.agent_id,
+                    pending_exec.dispatch_id,
+                )
+
+            except Exception:
+                logger.exception(
+                    "Failed to publish cancellation to worker %s",
+                    pending_exec.agent_id,
+                )
+
+        # Update task and subtask records.
+        task_service.update_task_status(
+            task_id,
+            "CANCELLED",
+            error="cancelled by user",
+        )
+
+        task_service.cancel_pending_subtasks(
+            task_id,
+            error="cancelled by user",
+        )
+
+        # Wake any coroutines waiting for worker results.
+        for pending_exec in active_dispatches:
+            pending_exec.event.set()
+
+        # Stop the Master Agent's local orchestration.
         runner = self._task_runners.get(task_id)
+
         if runner is not None and not runner.done():
             runner.cancel()
-        await event_bus.emit(task_id, "master", "task_cancelled", "task cancelled by user", level="WARN")
+
+        await event_bus.emit(
+            task_id,
+            "master",
+            "task_cancelled",
+            "task cancellation requested from active workers",
+            level="WARN",
+        )
+
         return task_service.get_task(task_id)
 
     async def run_task(self, user_request: str) -> dict:
@@ -314,8 +488,11 @@ class MasterAgent:
             return task_service.get_task(task_id)
 
         task_service.create_subtasks(task_id, plan)
-        await event_bus.emit(task_id, "master", "planning_complete",
-                              f"decomposed into {len(plan['tasks'])} subtask(s)")
+        planner_provider = plan.get("planner_provider", "unknown")
+        planner_detail = f"decomposed into {len(plan['tasks'])} subtask(s) via {planner_provider}"
+        if plan.get("planner_fallback_reason"):
+            planner_detail += f" ({plan['planner_fallback_reason']})"
+        await event_bus.emit(task_id, "master", "planning_complete", planner_detail)
 
         if self._is_cancelled(task_id):
             task_service.cancel_pending_subtasks(task_id)
@@ -356,8 +533,20 @@ class MasterAgent:
                 task_service.cancel_pending_subtasks(task_id)
                 task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
             elif failed:
-                task_service.update_task_status(task_id, "FAILED", error="one or more subtasks failed")
-                await event_bus.emit(task_id, "master", "task_failed", "task failed", level="ERROR")
+                task_snapshot = task_service.get_task(task_id) or {}
+                subtask_errors = [
+                    s.get("error")
+                    for s in task_snapshot.get("subtasks", [])
+                    if s.get("status") == "FAILED" and s.get("error")
+                ]
+                if len(subtask_errors) == 1:
+                    err_msg = subtask_errors[0]
+                elif subtask_errors:
+                    err_msg = "one or more subtasks failed: " + "; ".join(subtask_errors)
+                else:
+                    err_msg = "one or more subtasks failed"
+                task_service.update_task_status(task_id, "FAILED", error=err_msg)
+                await event_bus.emit(task_id, "master", "task_failed", err_msg, level="ERROR")
             else:
                 task_service.update_task_status(task_id, "VERIFYING")
                 await event_bus.emit(task_id, "master", "verifying", "verifying final state")
@@ -366,6 +555,11 @@ class MasterAgent:
                     task_service.update_task_status(task_id, "CANCELLED", error="cancelled by user")
                 else:
                     final_result = self._combine_results(task_id, subtasks)
+                    final_result["planner_provider"] = plan.get("planner_provider", "unknown")
+                    if plan.get("planner_model"):
+                        final_result["planner_model"] = plan["planner_model"]
+                    if plan.get("planner_fallback_reason"):
+                        final_result["planner_fallback_reason"] = plan["planner_fallback_reason"]
                     if task_service.update_task_status(task_id, "COMPLETED", result=final_result):
                         await event_bus.emit(task_id, "master", "task_completed", "task completed successfully")
         except asyncio.CancelledError:
@@ -375,6 +569,7 @@ class MasterAgent:
             raise
         finally:
             self._pending_by_task.pop(task_id, None)
+            self._subtask_workers.pop(task_id, None)
             self._cancelled_tasks.discard(task_id)
             self.status = self._idle_status()
 
@@ -384,6 +579,11 @@ class MasterAgent:
         subtask_id = subtask["id"]
         agent = subtask["agent"]
         action = subtask["action"]
+        if not is_action_supported(agent, action):
+            err = f"Unsupported action '{action}' for agent '{agent}'"
+            task_service.update_subtask(subtask_id, status="FAILED", error=err)
+            await event_bus.emit(task_id, agent, "subtask_failed", err, level="ERROR")
+            return False
         if self._is_cancelled(task_id):
             task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
             return False
@@ -396,6 +596,14 @@ class MasterAgent:
             await event_bus.emit(task_id, agent, "subtask_failed", error, level="ERROR")
             return False
 
+        preferred_worker: str | None = None
+        if agent == "laptop" and action in ("read_file", "move_file"):
+            task_workers = self._subtask_workers.get(task_id, {})
+            for dep_id in subtask.get("depends_on", []):
+                if dep_id in task_workers:
+                    preferred_worker = task_workers[dep_id]
+                    break
+
         task_service.update_subtask(subtask_id, status="RUNNING", input=payload)
         await event_bus.emit(task_id, agent, "subtask_started", f"{agent}: {action}")
         self._pending_by_task.setdefault(task_id, set()).add(subtask_id)
@@ -406,12 +614,37 @@ class MasterAgent:
                     task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
                     return False
 
-                exec_id = execution_service.start_execution(task_id, subtask_id, agent, action)
-                ev = asyncio.Event()
-                self._pending[subtask_id] = ev
+                target_agent_id = self._select_agent_instance(
+                    agent, action=action, preferred_agent_id=preferred_worker
+                )
+                if not target_agent_id:
+                    instances = self._effective_instances(agent)
+                    reserved = self._reserved_instances.get(agent, set())
+                    if any(st in ("BUSY", "busy") or aid in reserved for aid, st in instances.items()):
+                        err = f"No READY {agent} worker available (all instances BUSY)"
+                    else:
+                        err = f"No READY {agent} worker available"
+                    logger.warning("Refusing dispatch for %s:%s (%s)", agent, action, err)
+                    task_service.update_subtask(subtask_id, status="FAILED", error=err)
+                    await event_bus.emit(task_id, agent, "agent_unavailable", err, level="ERROR")
+                    return False
 
-                target_agent_id = self._select_agent_instance(agent)
+                exec_id = execution_service.start_execution(task_id, subtask_id, agent, action)
+                dispatch_id = str(uuid.uuid4())
+                ev = asyncio.Event()
+                pending_exec = PendingExecution(
+                    task_id=task_id,
+                    subtask_id=subtask_id,
+                    agent_type=agent,
+                    agent_id=target_agent_id,
+                    dispatch_id=dispatch_id,
+                    event=ev,
+                )
+                self._pending[subtask_id] = pending_exec
+                self._reserved_instances.setdefault(agent, set()).add(target_agent_id)
+
                 msg = TaskMessage(
+                    dispatch_id=dispatch_id,
                     task_id=task_id,
                     subtask_id=subtask_id,
                     source_agent="master",
@@ -421,12 +654,15 @@ class MasterAgent:
                     payload=payload,
                     retry_count=attempt,
                 )
-                await self.bus.publish(topics.TASK_TOPICS[agent], msg.model_dump())
-
+                result_msg: dict = {}
                 try:
+                    await self.bus.publish(topics.TASK_TOPICS[agent], msg.model_dump())
                     await asyncio.wait_for(ev.wait(), timeout=25)
+                    result_msg = self._last_result.pop(dispatch_id, {})
+                except asyncio.CancelledError:
+                    execution_service.finish_execution(exec_id, "cancelled")
+                    raise
                 except asyncio.TimeoutError:
-                    self._pending.pop(subtask_id, None)
                     execution_service.finish_execution(exec_id, "failed")
                     if self._is_cancelled(task_id):
                         task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
@@ -439,14 +675,27 @@ class MasterAgent:
                         continue
                     task_service.update_subtask(subtask_id, status="FAILED", error="timeout")
                     return False
+                except Exception as exc:  # noqa: BLE001
+                    execution_service.finish_execution(exec_id, "failed")
+                    task_service.update_subtask(subtask_id, status="FAILED", error=str(exc))
+                    await event_bus.emit(task_id, agent, "subtask_failed", f"{agent}:{action} failed: {exc}",
+                                         level="ERROR")
+                    return False
+                finally:
+                    if self._pending.get(subtask_id) is pending_exec:
+                        self._pending.pop(subtask_id, None)
+                    self._last_result.pop(dispatch_id, None)
+                    reserved_set = self._reserved_instances.get(agent)
+                    if reserved_set is not None:
+                        reserved_set.discard(target_agent_id)
+                        if not reserved_set:
+                            self._reserved_instances.pop(agent, None)
 
-                self._pending.pop(subtask_id, None)
                 if self._is_cancelled(task_id):
                     execution_service.finish_execution(exec_id, "cancelled")
                     task_service.update_subtask(subtask_id, status="CANCELLED", error="cancelled by user")
                     return False
 
-                result_msg = self._last_result.pop(subtask_id, {})
                 status = result_msg.get("status")
 
                 if status == "completed":
@@ -456,6 +705,7 @@ class MasterAgent:
                         agent, action, result_msg.get("result", {}), require_real=require_real
                     )
                     if verified:
+                        self._subtask_workers.setdefault(task_id, {})[subtask_id] = target_agent_id
                         task_service.update_subtask(subtask_id, status="COMPLETED", output=result_msg.get("result"))
                         await event_bus.emit(task_id, agent, "subtask_completed",
                                              f"{agent}:{action} completed ({reason})")
@@ -481,12 +731,19 @@ class MasterAgent:
                         "adb is unavailable",
                         "ocr dependency is unavailable",
                         "no physical android device",
+                        "multiple android devices",
+                        "unauthorized",
                         "misrepresented as physical",
                         "real hardware/execution required",
                         "no connected webcam",
                         "no connected android",
                         "no file matching",
                         "file not found",
+                        "unsupported action",
+                        "url not in allowlist",
+                        "element not found",
+                        "not found on connected device",
+                        "cancelled by user",
                     )
                 )
                 if not non_retryable and attempt < settings.max_task_retries and not self._is_cancelled(task_id):
@@ -505,7 +762,10 @@ class MasterAgent:
                                          level="ERROR")
                 return False
         finally:
-            self._pending.pop(subtask_id, None)
+            pending_exec = self._pending.get(subtask_id)
+            if pending_exec is not None and pending_exec.task_id == task_id:
+                self._pending.pop(subtask_id, None)
+                self._last_result.pop(pending_exec.dispatch_id, None)
             if task_id in self._pending_by_task:
                 self._pending_by_task[task_id].discard(subtask_id)
 
@@ -566,9 +826,13 @@ class MasterAgent:
             return out_payload
 
         if agent == "laptop":
-            if action == "read_file" and not (base_payload.get("file_path") or base_payload.get("path")):
-                if laptop_file_path:
+            if action == "read_file":
+                raw_fp = base_payload.get("file_path") or base_payload.get("path") or ""
+                if (not raw_fp or ("{{" in str(raw_fp) and "}}" in str(raw_fp))) and laptop_file_path:
                     base_payload["file_path"] = laptop_file_path
+                elif raw_fp and "{{" in str(raw_fp) and "}}" in str(raw_fp):
+                    base_payload.pop("file_path", None)
+                    base_payload.pop("path", None)
             if fields:
                 base_payload.setdefault("extracted_fields", dict(fields))
             if action == "search_web" and not base_payload.get("query"):

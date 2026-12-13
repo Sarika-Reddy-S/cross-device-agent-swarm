@@ -210,11 +210,16 @@ export function TaskDetail({
           )}
           {laptop && (
             <span className="rounded border border-white/10 px-2 py-1">
-              Laptop: {modeLabel(laptop?.output?.mode ?? laptop?.output?.status)}
+              Laptop: {modeLabel(laptop?.output?.mode ?? laptop?.output?.status ?? laptop?.status)}
             </span>
           )}
           {mobile && (
             <span className="rounded border border-white/10 px-2 py-1">Mobile: {modeLabel(modes.mobile ?? fill?.output?.mode ?? mobile?.output?.mode)}</span>
+          )}
+          {typeof task.result?.planner_provider === "string" && (
+            <span className="rounded border border-white/10 px-2 py-1">
+              Planner: {String(task.result.planner_provider).toUpperCase()}
+            </span>
           )}
         </div>
       </Card>
@@ -250,6 +255,23 @@ export function TaskDetail({
       <Card title="Master Agent result">
         <pre className="overflow-x-auto rounded bg-black/40 p-2 text-xs">{JSON.stringify(task.result ?? null, null, 2)}</pre>
       </Card>
+
+      {task.screenshots && task.screenshots.length > 0 && (
+        <Card title="Captured Images & Screenshots">
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            {task.screenshots.map((file) => (
+              <div key={file} className="rounded-lg border border-white/10 bg-black/40 p-2">
+                <div className="mb-1 truncate font-mono text-xs text-slate-400">{file}</div>
+                <img
+                  src={api.screenshotUrl(file)}
+                  alt={file}
+                  className="max-h-64 w-full rounded object-contain"
+                />
+              </div>
+            ))}
+          </div>
+        </Card>
+      )}
 
       <Card title="Live Agent Monitor">
         <div className="flex flex-wrap items-center gap-2 text-xs">

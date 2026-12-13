@@ -15,6 +15,7 @@ def _now() -> str:
 
 class TaskMessage(BaseModel):
     message_id: str = Field(default_factory=_uuid)
+    dispatch_id: str = Field(default_factory=_uuid)
     task_id: str
     subtask_id: Optional[str] = None
     source_agent: str
@@ -29,6 +30,7 @@ class TaskMessage(BaseModel):
 
 class ResultMessage(BaseModel):
     message_id: str = Field(default_factory=_uuid)
+    dispatch_id: Optional[str] = None
     task_id: str
     subtask_id: Optional[str] = None
     agent: str

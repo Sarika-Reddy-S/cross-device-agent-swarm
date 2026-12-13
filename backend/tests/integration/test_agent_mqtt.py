@@ -20,7 +20,9 @@ def _reset_inprocess_bus():
     InProcessBus._instance = None
 
 
-async def _dispatch_and_wait(bus: MQTTBus, agent_type: str, action: str, payload: dict) -> dict:
+async def _dispatch_and_wait(
+    bus: MQTTBus, agent_type: str, action: str, payload: dict, target_agent_id: str
+) -> dict:
     result_holder = {}
     done = asyncio.Event()
 
@@ -29,8 +31,15 @@ async def _dispatch_and_wait(bus: MQTTBus, agent_type: str, action: str, payload
         done.set()
 
     await bus.subscribe(topics.RESULT_TOPICS[agent_type], on_result)
-    msg = TaskMessage(task_id="t1", subtask_id="s1", source_agent="master",
-                       target_agent=agent_type, action=action, payload=payload)
+    msg = TaskMessage(
+        task_id="t1",
+        subtask_id="s1",
+        source_agent="master",
+        target_agent=agent_type,
+        target_agent_id=target_agent_id,
+        action=action,
+        payload=payload,
+    )
     await bus.publish(topics.TASK_TOPICS[agent_type], msg.model_dump())
     await asyncio.wait_for(done.wait(), timeout=10)
     return result_holder
@@ -43,9 +52,10 @@ async def test_master_to_camera_over_mqtt():
     agent = CameraAgent(bus, agent_id="camera-test")
     await agent.start()
     try:
-        result = await _dispatch_and_wait(bus, "camera", "capture_and_extract_document", {})
+        result = await _dispatch_and_wait(bus, "camera", "capture_and_extract_document", {}, "camera-test")
         assert result["status"] == "completed"
         assert result["agent"] == "camera"
+        assert result["agent_id"] == "camera-test"
         assert "fields" in result["result"]
     finally:
         await agent.stop()
@@ -68,9 +78,10 @@ async def test_master_to_laptop_over_mqtt():
         fast_browser_result = {"status": "simulated", "reason": "mocked for MQTT path test",
                                "action": "search_web", "url": "https://example.com"}
         with patch.object(agent.browser, "execute", new=AsyncMock(return_value=fast_browser_result)):
-            result = await _dispatch_and_wait(bus, "laptop", "search_web", {})
+            result = await _dispatch_and_wait(bus, "laptop", "search_web", {}, "laptop-test")
 
         assert result["agent"] == "laptop"
+        assert result["agent_id"] == "laptop-test"
         assert result["status"] == "completed"
         assert result["result"]["status"] in ("completed", "simulated", "blocked")
     finally:
@@ -85,8 +96,9 @@ async def test_master_to_mobile_over_mqtt():
     agent = MobileAgent(bus, agent_id="mobile-test")
     await agent.start()
     try:
-        result = await _dispatch_and_wait(bus, "mobile", "open_student_form", {})
+        result = await _dispatch_and_wait(bus, "mobile", "open_student_form", {}, "mobile-test")
         assert result["agent"] == "mobile"
+        assert result["agent_id"] == "mobile-test"
         assert result["status"] == "completed"
         assert result["result"]["screen"] == "student_form"
     finally:

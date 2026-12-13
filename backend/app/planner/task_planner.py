@@ -14,7 +14,9 @@ logger = logging.getLogger("planner")
 
 def plan_task(user_request: str) -> dict:
     plan = decompose(user_request)
-    return validate_plan(plan)
+    validated = validate_plan(plan)
+    validated.setdefault("planner_provider", "rule_based")
+    return validated
 
 
 async def plan_task_async(
@@ -23,11 +25,30 @@ async def plan_task_async(
     agent_statuses: dict[str, str] | None = None,
 ) -> dict:
     provider = llm or await get_llm_provider()
+    fallback_reason: str | None = getattr(provider, "reason", None)
+
     if provider.name != "mock" and await provider.is_available():
         try:
             plan = await decompose_with_llm(user_request, provider, agent_statuses=agent_statuses)
-            logger.info("Planned task via LLM provider '%s' (%d subtasks)", provider.name, len(plan["tasks"]))
+            plan["planner_provider"] = provider.name
+            if getattr(provider, "model", None):
+                plan["planner_model"] = getattr(provider, "model")
+            logger.info(
+                "Planned task via LLM provider '%s' model='%s' (%d subtasks)",
+                provider.name,
+                getattr(provider, "model", "unknown"),
+                len(plan["tasks"]),
+            )
             return plan
         except Exception as exc:  # noqa: BLE001
+            fallback_reason = str(exc)
             logger.warning("LLM planning failed (%s); falling back to rule-based planner", exc)
-    return plan_task(user_request)
+    elif provider.name != "mock":
+        fallback_reason = getattr(provider, "last_error", None) or f"provider '{provider.name}' unavailable"
+        logger.warning("LLM provider '%s' unavailable (%s); using rule-based planner", provider.name, fallback_reason)
+
+    plan = plan_task(user_request)
+    plan["planner_provider"] = "mock" if provider.name == "mock" else "rule_based_fallback"
+    if fallback_reason:
+        plan["planner_fallback_reason"] = fallback_reason
+    return plan

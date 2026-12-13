@@ -33,3 +33,13 @@ RESULT_TOPICS = {
     "laptop": LAPTOP_RESULTS,
     "mobile": MOBILE_RESULTS,
 }
+
+CAMERA_CANCEL = "agent/camera/cancel"
+LAPTOP_CANCEL = "agent/laptop/cancel"
+MOBILE_CANCEL = "agent/mobile/cancel"
+
+CANCEL_TOPICS = {
+    "camera": CAMERA_CANCEL,
+    "laptop": LAPTOP_CANCEL,
+    "mobile": MOBILE_CANCEL,
+}

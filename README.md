@@ -161,24 +161,16 @@ and no Ollama running, the system still runs the complete pipeline for real:
 
 The dashboard shows a **DEMO MODE** banner whenever `demo_mode` is true.
 
-## Real Hardware Mode
+## Real Hardware & Production Mode (Default `.env`)
 
-Set `DEMO_MODE=false` in `.env`, then:
+`.env` is configured with `DEMO_MODE=false` and `OLLAMA_MODEL=qwen2.5-coder:1.5b`:
 
-- **Webcam:** set `CAMERA_INDEX` to your device index; `CameraAgent` will
-  capture real frames via OpenCV instead of the sample image.
-- **Android device:** connect over USB with debugging enabled; `adb devices`
-  must list it. `MobileAgent`/`AndroidAutomation` auto-detects a real device
-  and switches off the simulator automatically.
-- **Ollama:** run `ollama serve` and `ollama pull llava` (or your vision
-  model of choice), set `OLLAMA_VISION_MODEL`; `LLMProvider`/`VisionProvider`
-  will detect it's reachable and switch off the mock automatically.
-- **Browser:** run `python -m playwright install chromium` where network
-  access allows it.
+- **Ollama LLM Planner:** `OllamaProvider` verifies connectivity (`GET /api/tags`) and checks that `OLLAMA_MODEL` (`qwen2.5-coder:1.5b`) is installed. If Ollama or the model is unavailable, `MockProvider` + deterministic rule-based decomposition (`task_decomposer.py`) act as an explicit fallback (never silently pretending to be Ollama).
+- **Webcam & OCR:** `CAMERA_INDEX=auto` probes indexes `0..5`. With `DEMO_MODE=false`, `CameraAgent` captures actual webcam frames, applies OpenCV preprocessing (grayscale, denoise, CLAHE contrast, conditional adaptive thresholding), and runs Tesseract OCR (`TESSERACT_PATH` or `PATH` / standard Windows install locations). Missing webcam or Tesseract fails explicitly without fake demo data.
+- **Android device:** Connect over USB with debugging enabled (`adb devices`). When multiple devices are attached, set `ANDROID_DEVICE_ID` (or pass `device_id`) — ambiguous multi-device dispatch is rejected rather than guessing `devices[0]`.
+- **Browser:** Playwright Chromium automation with domain allowlist and before/after screenshots (served via `GET /screenshots/{filename}`).
 
-No task-protocol changes are needed switching modes — the Master Agent and
-MQTT contract are identical; only the concrete provider/automation
-implementation underneath changes.
+Set `DEMO_MODE=true` in `.env` (or environment) to allow simulated camera/mobile fallbacks when hardware is absent.
 
 ## API Documentation
 
@@ -205,6 +197,7 @@ Full interactive docs: `GET /docs` (Swagger UI) once the backend is running.
 | GET | `/mobile/simulator/state` | Current simulated Android screen/state |
 | GET | `/laptop/status` | Whether Playwright is installed |
 | GET | `/camera/status` | Cached camera probe mode and index |
+| GET | `/screenshots/{filename}` | Serve captured camera/browser/desktop images safely |
 | GET | `/logs` | Recent structured log/event entries |
 | WS | `/ws/tasks/{task_id}` | Live event stream for one task |
 

@@ -1,15 +1,15 @@
-"""
-Webcam capture + OpenCV preprocessing for the Camera Agent.
-Falls back to using a bundled sample document image when no physical
-webcam is available (this sandbox / most CI hosts / headless servers).
+"""Webcam capture + OpenCV discovery for the Camera Agent.
 
-Camera indexes are probed once and cached so the dashboard/hardware
-endpoints do not repeatedly open the physical device.
+Falls back to using a bundled sample document image only when DEMO_MODE=true
+and real hardware was not explicitly requested.
+Camera indexes are probed once and cached so the dashboard/hardware endpoints
+do not repeatedly open the physical device.
 """
 from __future__ import annotations
 
 import logging
 from pathlib import Path
+from typing import Any
 
 logger = logging.getLogger("agent_swarm.camera")
 
@@ -29,6 +29,15 @@ def reset_camera_cache() -> None:
     _camera_cache["index"] = None
 
 
+def _is_valid_frame(ret: bool, frame: Any) -> bool:
+    if not ret or frame is None:
+        return False
+    size = getattr(frame, "size", None)
+    if isinstance(size, int) and size <= 0:
+        return False
+    return True
+
+
 def demo_sample_image_path() -> Path:
     """Return an existing demo document image, generating one if needed."""
     for candidate in _SAMPLE_CANDIDATES:
@@ -43,11 +52,8 @@ def demo_sample_image_path() -> Path:
 DEMO_SAMPLE_IMAGE = str(_SAMPLE_CANDIDATES[0])
 
 
-def auto_detect_camera(max_index: int = 5, force: bool = False) -> int | None:
-    """Probe camera indexes 0..max_index and return the first working one.
-
-    Result is cached for the process lifetime unless force=True.
-    """
+def auto_detect_camera(max_index: int = 6, force: bool = False) -> int | None:
+    """Probe camera indexes 0..max_index-1 and return the first working one."""
     if _camera_cache["probed"] and not force:
         return _camera_cache["index"]
     try:
@@ -61,18 +67,49 @@ def auto_detect_camera(max_index: int = 5, force: bool = False) -> int | None:
         cap = cv2.VideoCapture(i)
         try:
             if cap.isOpened():
-                ret, _ = cap.read()
-                if ret:
+                ret, frame = cap.read()
+                if _is_valid_frame(ret, frame):
                     logger.info("Auto-detected working camera at index %d", i)
                     found = i
                     break
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Camera probe failed at index %d: %s", i, exc)
         finally:
             cap.release()
     _camera_cache["probed"] = True
     _camera_cache["index"] = found
     if found is None:
-        logger.info("No working camera detected; demo sample image will be used")
+        logger.info("No working camera detected")
     return found
+
+
+def list_available_cameras(max_index: int = 6) -> list[dict[str, Any]]:
+    """Return metadata for all working camera indexes."""
+    try:
+        import cv2
+    except ImportError:
+        return []
+    cameras: list[dict[str, Any]] = []
+    for i in range(max_index):
+        cap = cv2.VideoCapture(i)
+        try:
+            if cap.isOpened():
+                ret, frame = cap.read()
+                if _is_valid_frame(ret, frame):
+                    w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+                    h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+                    fps = cap.get(cv2.CAP_PROP_FPS)
+                    cameras.append({
+                        "index": i,
+                        "device": f"Camera {i}",
+                        "resolution": f"{w}x{h}",
+                        "fps": fps,
+                    })
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            cap.release()
+    return cameras
 
 
 def cached_camera_index() -> int | None:
@@ -89,8 +126,8 @@ def webcam_available(index: int | None = None) -> tuple[bool, int | None]:
         cap = cv2.VideoCapture(index)
         try:
             if cap.isOpened():
-                ret, _ = cap.read()
-                return (ret, index)
+                ret, frame = cap.read()
+                return (_is_valid_frame(ret, frame), index)
             return (False, index)
         finally:
             cap.release()
@@ -132,9 +169,10 @@ def capture_frame(out_path: str, index: int | None = None) -> tuple[str, bool]:
                 ok, frame = cap.read() if cap.isOpened() else (False, None)
             finally:
                 cap.release()
-            if ok:
+            if _is_valid_frame(ok, frame):
                 Path(out_path).parent.mkdir(parents=True, exist_ok=True)
-                cv2.imwrite(out_path, frame)
+                if not cv2.imwrite(out_path, frame):
+                    raise RuntimeError(f"Failed to save captured frame to {out_path}")
                 logger.info("Real camera capture from index %d -> %s", resolved, out_path)
                 return out_path, True
             logger.warning("Webcam opened but frame read failed -> using sample image")
@@ -173,14 +211,16 @@ def _generate_sample_image(path: str) -> None:
 
 
 def preprocess_image(in_path: str, out_path: str) -> str:
-    """Grayscale + threshold, to improve OCR accuracy. Falls back to a
-    plain copy if OpenCV isn't importable."""
+    """Grayscale + adaptive contrast enhancement to improve OCR accuracy."""
     try:
         import cv2
         img = cv2.imread(in_path)
+        if img is None:
+            raise ValueError(f"Unable to read image file: {in_path}")
         gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
-        _, thresh = cv2.threshold(gray, 150, 255, cv2.THRESH_BINARY)
-        cv2.imwrite(out_path, thresh)
+        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+        enhanced = clahe.apply(gray)
+        cv2.imwrite(out_path, enhanced)
         return out_path
     except Exception:
         logger.warning("OpenCV preprocessing unavailable -> using original image")

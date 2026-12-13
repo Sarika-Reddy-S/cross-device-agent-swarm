@@ -157,8 +157,8 @@ class BrowserAutomation:
             selector = payload.get("selector")
             search_selectors = (
                 [selector] if selector else [
-                    "input[name='search']",
                     "input#searchInput",
+                    "input[name='search']",
                     "input[name='q']",
                     "input[type='search']",
                     "input[type='text']",
@@ -166,10 +166,22 @@ class BrowserAutomation:
             )
             entered = False
             for sel in search_selectors:
-                loc = page.locator(sel).first
-                if loc.count() > 0:
-                    loc.fill(query, timeout=timeout_ms)
-                    loc.press("Enter", timeout=timeout_ms)
+                loc_group = page.locator(sel)
+                chosen = loc_group.first
+                count = chosen.count()
+                if isinstance(count, int) and count > 0:
+                    group_count = loc_group.count()
+                    if isinstance(group_count, int) and group_count > 1:
+                        for idx in range(min(group_count, 5)):
+                            cand = loc_group.nth(idx)
+                            try:
+                                if cand.is_visible():
+                                    chosen = cand
+                                    break
+                            except Exception:  # noqa: BLE001
+                                break
+                    chosen.fill(query, timeout=timeout_ms)
+                    chosen.press("Enter", timeout=timeout_ms)
                     page.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
                     entered = True
                     break

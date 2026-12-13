@@ -95,14 +95,21 @@ export function Overview() {
           <div className="text-lg font-semibold capitalize">{status?.ai_provider ?? "—"}</div>
           <div className="text-xs text-slate-500">
             {status?.ai_provider === "mock"
-              ? "Reason: local model unavailable"
+              ? `Reason: ${status.ai_provider_reason || "local model unavailable"}`
               : status?.ai_provider
-              ? "Status: Connected"
+              ? `Model: ${status.ai_model || "ollama"}`
               : "Loading…"}
           </div>
         </Card>
         <Card title="Vision Provider">
           <div className="text-lg font-semibold capitalize">{status?.vision_provider ?? "—"}</div>
+          <div className="text-xs text-slate-500">
+            {status?.vision_provider === "mock"
+              ? `Reason: ${status.vision_provider_reason || "vision model unavailable"}`
+              : status?.vision_provider
+              ? `Model: ${status.vision_model || "llava"}`
+              : "Loading…"}
+          </div>
         </Card>
         <Card title="Database">
           <div className="text-lg font-semibold capitalize">{status?.database ?? "—"}</div>

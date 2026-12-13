@@ -39,21 +39,37 @@ async def lifespan(_app: FastAPI):
     agents: list = []
 
     try:
-        bus = MQTTBus(client_id="backend")
+        mode = settings.deployment_mode
+        if mode not in ("combined", "master_only"):
+            raise ValueError(
+                f"Backend server requires deployment_mode='combined' or 'master_only', got {mode!r}. "
+                "Use agents/<type>/run_standalone.py for standalone worker processes."
+            )
+
+        client_id = settings.mqtt_client_id or "backend"
+        bus = MQTTBus(client_id=client_id)
         await bus.connect()
         app_state["mqtt_connected"] = bus.is_connected()
         app_state["mqtt_mode"] = bus.connection_mode()
+        app_state["deployment_mode"] = mode
 
         llm = await get_llm_provider()
         vision = await get_vision_provider()
         app_state["ai_provider"] = llm.name
+        app_state["ai_model"] = getattr(llm, "model", None) or settings.ollama_model
+        app_state["ai_provider_reason"] = getattr(llm, "reason", None)
         app_state["vision_provider"] = vision.name
+        app_state["vision_model"] = getattr(vision, "model", None) or settings.ollama_vision_model
+        app_state["vision_provider_reason"] = getattr(vision, "reason", None)
 
         master = MasterAgent(bus)
-        camera = CameraAgent(bus, agent_id="camera-01")
-        laptop = LaptopAgent(bus, agent_id="laptop-01")
-        mobile = MobileAgent(bus, agent_id="mobile-01")
-        agents = [camera, laptop, mobile]
+        if mode == "combined":
+            camera = CameraAgent(bus, agent_id="camera-01")
+            laptop = LaptopAgent(bus, agent_id="laptop-01")
+            mobile = MobileAgent(bus, agent_id="mobile-01")
+            agents = [camera, laptop, mobile]
+        else:
+            agents = []
 
         await master.start()
         for agent in agents:
@@ -63,8 +79,10 @@ async def lifespan(_app: FastAPI):
         app_state["master_agent"] = master
         app_state["agents"] = agents
         logging.getLogger("main").info(
-            "startup complete: mqtt_mode=%s ai_provider=%s vision_provider=%s demo_mode=%s",
-            app_state["mqtt_mode"], llm.name, vision.name, settings.demo_mode,
+            "startup complete: deployment_mode=%s local_workers=%d mqtt_mode=%s mqtt=%s:%s "
+            "ai_provider=%s vision_provider=%s demo_mode=%s",
+            mode, len(agents), app_state["mqtt_mode"], settings.mqtt_host, settings.mqtt_port,
+            llm.name, vision.name, settings.demo_mode,
         )
         yield
     finally:

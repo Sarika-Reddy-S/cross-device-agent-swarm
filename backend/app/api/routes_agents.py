@@ -1,8 +1,9 @@
 """Agent registry and device connection endpoints."""
 from fastapi import APIRouter, HTTPException
 from ..services import agent_service
-from ..automation.android import list_devices, get_device_info, _adb_available
+from ..automation.android import list_devices, list_device_states, get_device_info, _adb_available
 from ..automation.camera import cached_camera_index
+from ..config import settings
 
 router = APIRouter()
 
@@ -44,10 +45,14 @@ async def get_agent(agent_id: str):
 
 @router.get("/mobile/devices")
 async def mobile_devices():
-    devices = list_devices(use_cache=True)
+    states = list_device_states(use_cache=True)
+    devices = states["ready"]
     device_info = [get_device_info(d) for d in devices]
+    selected = settings.android_device_id if settings.android_device_id in devices else (devices[0] if len(devices) == 1 else None)
     return {
         "devices": devices,
+        "device_states": states,
+        "selected_device": selected,
         "device_info": device_info,
         "mode": "real" if devices else "simulated",
         "adb_available": _adb_available(),

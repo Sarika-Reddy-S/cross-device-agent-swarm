@@ -1,9 +1,13 @@
 """System status and health endpoints, including real hardware detection."""
-from fastapi import APIRouter
+from pathlib import Path
+from fastapi import APIRouter, HTTPException
+from fastapi.responses import FileResponse
 from ..config import settings
 from ..services import execution_service
+from ..vision.ocr import get_available_languages, tesseract_available
 
 router = APIRouter()
+_SCREENSHOT_DIR = Path(__file__).resolve().parents[2] / "screenshots"
 
 
 @router.get("/health")
@@ -19,13 +23,25 @@ async def system_status(request_app=None):
     mqtt_mode = bus.connection_mode() if bus is not None else app_state.get("mqtt_mode", "unknown")
     return {
         "app_env": settings.app_env,
+        "deployment_mode": app_state.get("deployment_mode", settings.deployment_mode),
         "demo_mode": settings.demo_mode,
         "mqtt": {
             "connected": mqtt_connected,
             "mode": mqtt_mode,
+            "host": settings.mqtt_host,
+            "port": settings.mqtt_port,
+            "strict": settings.mqtt_strict,
         },
         "ai_provider": app_state.get("ai_provider", "unknown"),
+        "ai_model": app_state.get("ai_model", settings.ollama_model),
+        "ai_provider_reason": app_state.get("ai_provider_reason"),
         "vision_provider": app_state.get("vision_provider", "unknown"),
+        "vision_model": app_state.get("vision_model", settings.ollama_vision_model),
+        "vision_provider_reason": app_state.get("vision_provider_reason"),
+        "ocr": {
+            "tesseract_available": tesseract_available(),
+            "languages": get_available_languages(),
+        },
         "database": "connected",
         "metrics": execution_service.metrics_summary(),
         "hardware": app_state.get("hardware", {}),
@@ -112,3 +128,15 @@ async def logs(limit: int = 100):
         ]
     finally:
         db.close()
+
+
+@router.get("/screenshots/{filename}")
+async def get_screenshot(filename: str):
+    """Serve captured screenshot/document images safely from backend/screenshots."""
+    if not filename or Path(filename).name != filename or ".." in filename:
+        raise HTTPException(400, "invalid screenshot filename")
+    root = _SCREENSHOT_DIR.resolve()
+    target = (root / filename).resolve()
+    if target.parent != root or not target.is_file():
+        raise HTTPException(404, "screenshot not found")
+    return FileResponse(str(target))

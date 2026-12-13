@@ -18,16 +18,19 @@
 *.pfx
 
 # Python
-__pycache__/
+**/__pycache__/
 *.pyc
-.venv/
+.pytest_cache/
+**/.venv/
 
 # Frontend
-node_modules/
-dist/
+**/node_modules/
+**/dist/
 
-# Generated files
-screenshots/
+# Generated files and local captures
+**/screenshots/
+**/captures/
 
-# Local temporary files
-cls
+# Local logs and temporary files
+*.log
+*.tmp

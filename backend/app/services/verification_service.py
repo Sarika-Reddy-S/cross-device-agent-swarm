@@ -98,6 +98,24 @@ def verify_result(
     if action == "find_file" and not (result.get("file_path") and result.get("matches")):
         return False, "find_file returned no matching file path"
 
+    if action == "read_file" and not (result.get("file_path") and (result.get("text") or result.get("fields"))):
+        return False, "read_file returned no file path or content"
+
+    if action in ("write_file", "create_file") and not result.get("file_path"):
+        return False, f"{action} returned no target file_path"
+
+    if action == "move_file" and not (result.get("destination") or result.get("file_path")):
+        return False, "move_file returned no destination path"
+
+    if action == "list_dir" and not isinstance(result.get("entries"), list):
+        return False, "list_dir returned no directory entries list"
+
+    if action in ("desktop_screenshot", "take_screenshot") and not result.get("screenshot"):
+        return False, f"{action} returned no screenshot path"
+
+    if action == "fill_student_form" and not (result.get("fields_entered") or result.get("form_fields")):
+        return False, "fill_student_form returned no entered form fields"
+
     if action == "verify_submission" and "verified" not in result:
         return False, "no verification evidence; refusing to assume success"
 

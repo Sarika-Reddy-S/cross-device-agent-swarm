@@ -43,6 +43,7 @@ export interface Task {
   mobile_payload?: Record<string, unknown> | null;
   mobile_form_state?: Record<string, string> | null;
   verification_result?: Record<string, unknown> | null;
+  screenshots?: string[];
   execution_modes?: ExecutionModes;
 }
 
@@ -81,10 +82,16 @@ export interface OcrMetrics {
 
 export interface SystemStatus {
   app_env: string;
+  deployment_mode?: string;
   demo_mode: boolean;
-  mqtt: { connected: boolean; mode: string };
+  mqtt: { connected: boolean; mode: string; host?: string; port?: number; strict?: boolean };
   ai_provider: string;
+  ai_model?: string;
+  ai_provider_reason?: string | null;
   vision_provider: string;
+  vision_model?: string;
+  vision_provider_reason?: string | null;
+  ocr?: { tesseract_available: boolean; languages: string[] };
   database: string;
   metrics: {
     total_actions: number;

@@ -30,6 +30,7 @@ export const api = {
   simulatorState: () => req<any>("/mobile/simulator/state"),
   cameraStatus: () => req<any>("/camera/status"),
   laptopStatus: () => req<any>("/laptop/status"),
+  screenshotUrl: (filename: string) => `${BASE_URL}/screenshots/${encodeURIComponent(filename)}`,
 };
 
 export function wsUrl(taskId: string): string {
